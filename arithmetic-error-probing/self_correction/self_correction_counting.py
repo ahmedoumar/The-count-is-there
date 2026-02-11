@@ -1,7 +1,9 @@
 import torch
 import json
 import os
+import random
 import argparse
+import numpy as np
 from transformers import AutoProcessor, AutoModelForCausalLM
 from tqdm import tqdm
 import re
@@ -158,7 +160,7 @@ def evaluate_vision_correction(model, processor, items, message_type, message, i
                 "role": "user",
                 "content": [
                     {"type": "image", "image": image_path},
-                    {"type": "text", "text": f"How many objects are in this image? Output the answer in the format {{count}}."},
+                    {"type": "text", "text": f"How many object(s) are in this image? Answer:"},
                 ],
             },
             {
@@ -377,9 +379,16 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--results_file", type=str, default="generate_response_and_activation/error_detector_results_circular.json", help="Path to error detector results")
     parser.add_argument("--data_dir", type=str, default="data/counting", help="Data directory")
-    parser.add_argument("--message_type", type=str, default="neutral", help="Correction message type: suspecious, neutral, specific, stronger, detailed, custom. Pass -1 for all.")
+    parser.add_argument("--message_type", type=str, default="strong", help="Correction message type: suspecious, neutral, specific, stronger, detailed, custom. Pass -1 for all.")
     parser.add_argument("--model_id", type=str, default="Qwen/Qwen2-VL-3B-Instruct", help="HuggingFace model ID")
+    parser.add_argument("--seed", type=int, default=42, help="Random seed")
     args = parser.parse_args()
+
+    # Set seeds for reproducibility
+    random.seed(args.seed)
+    np.random.seed(args.seed)
+    torch.manual_seed(args.seed)
+    torch.cuda.manual_seed_all(args.seed)
     
     MODEL_ID = args.model_id
 

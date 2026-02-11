@@ -117,25 +117,33 @@ def evaluate_detector_detailed(model, id_to_hidden, layer_idx, metadata, detecto
     with torch.no_grad():
         if detector_type == "mlp":
             outputs = model(X)
-            probs = torch.nn.functional.softmax(outputs, dim=1)
-            _, preds = torch.max(outputs, 1)
+            # probs = torch.nn.functional.softmax(outputs, dim=1)
+            # _, preds = torch.max(outputs, 1)
             
-            # Entropy-based confidence
-            log_probs = torch.log(probs + 1e-10)
-            entropy = -torch.sum(probs * log_probs, dim=1)
-            max_entropy = torch.log(torch.tensor(outputs.size(1), dtype=torch.float, device=device))
-            confidence = 1.0 - (entropy / max_entropy)
+            # # Entropy-based confidence
+            # log_probs = torch.log(probs + 1e-10)
+            # entropy = -torch.sum(probs * log_probs, dim=1)
+            # max_entropy = torch.log(torch.tensor(outputs.size(1), dtype=torch.float, device=device))
+            # confidence = 1.0 - (entropy / max_entropy)
             
-            # Predictions are 0 (wrong) or 1 (correct)
+            # # Predictions are 0 (wrong) or 1 (correct)
+            # predictions = preds.cpu().numpy()
+            # confidences = confidence.cpu().numpy()
+            probs = torch.sigmoid(outputs).view(-1)
+            preds = (probs > 0.5).long()
+            
+            # Distance-from-threshold confidence
+            confidence = (2 * torch.abs(probs - 0.5)).clamp(0, 1)
+            
             predictions = preds.cpu().numpy()
             confidences = confidence.cpu().numpy()
-            
         elif detector_type == "circular_jointly":
             predicted_result = model(X)
-            predicted_labels = (predicted_result > 0.5).int()
+            predicted_probs = torch.sigmoid(predicted_result)
+            predicted_labels = (predicted_probs > 0.5).int()
             
-            # Distance-based confidence
-            conf = 2 * torch.abs(predicted_result - 0.5)
+            # Distance-from-threshold confidence
+            conf = 2 * torch.abs(predicted_probs - 0.5)
             
             predictions = predicted_labels.cpu().numpy().flatten()
             confidences = conf.cpu().numpy().flatten()
@@ -358,7 +366,7 @@ def main():
     results_by_task = {
         "gt_probe": {"meta": [], "best": {'score': -1.0, 'model': None, 'filename': None, 'architecture': None}},
         "output_probe": {"meta": [], "best": {'score': -1.0, 'model': None, 'filename': None, 'architecture': None}},
-        "error_detection": {"meta": [], "best": {'score': -1.0, 'model': None, 'filename': None, 'architecture': None}}
+        "error_detection": {"meta": [], "best_per_type": {}}
     }
     
     accuracy_results = {}
@@ -372,16 +380,16 @@ def main():
             
             # Setup Training Functions with Hyperparameters
             if arch == "linear":
-                train_fn = lambda X, Y: train_ridge_probe(X, Y, lambda_=0.1, epochs=2000, lr=0.01)
+                train_fn = lambda X, Y: train_ridge_probe(X, Y, lambda_=0.1, epochs=5000, lr=0.01)
                 test_fn = test_probe_ridge
             elif arch == "mlp":
-                train_fn = lambda X, Y: train_mlp_probe(X, Y.long(), epochs=2000, lr=0.001)
+                train_fn = lambda X, Y: train_mlp_probe(X, Y.long(), epochs=5000, lr=0.001)
                 test_fn = lambda X, Y, m: test_probe_mlp(X, Y.long(), m)
             elif arch == "logistic":
-                train_fn = lambda X, Y: train_logistic_probe(X, Y.long(), epochs=2000, lr=0.001)
+                train_fn = lambda X, Y: train_logistic_probe(X, Y.long(), epochs=5000, lr=0.001)
                 test_fn = lambda X, Y, m: test_probe_logistic(X, Y.long(), m)
             elif arch == "circular":
-                train_fn = lambda X, Y: train_circular_probe(X, Y, epochs=2000, lr=0.001)
+                train_fn = lambda X, Y: train_circular_probe(X, Y, epochs=5000, lr=0.001)
                 test_fn = test_probe_circular
             
             best_acc = 0.0
@@ -444,16 +452,16 @@ def main():
             X_test, Y_pred_test, Y_true_test, Y_binary_test = prepare_error_data_for_layer(id_to_hidden, layer_idx, test_meta, device)
             
             if det_type == "mlp":
-                 model = train_mlp_error_detector(X_train, Y_binary_train.long(), epochs=2000, lr=0.001)
+                 model = train_mlp_error_detector(X_train, Y_binary_train.long(), epochs=5000, lr=0.001)
                  acc, prec, rec, f1 = test_mlp_error_detector(X_test, Y_binary_test.long(), model)
             elif det_type == "circular_jointly":
-                 model = train_circular_error_detector_jointly(X_train, Y_binary_train, epochs=2000, lr=0.001)
+                 model = train_circular_error_detector_jointly(X_train, Y_binary_train, epochs=5000, lr=0.001)
                  acc, prec, rec, f1 = test_circular_error_detector_jointly(X_test, Y_binary_test, model)
             elif det_type == "logistic_seperately":
-                 model = train_logistic_error_detector_seperately(X_train, Y_pred_train.long(), Y_true_train.long(), epochs=2000, lr=0.001)
+                 model = train_logistic_error_detector_seperately(X_train, Y_pred_train.long(), Y_true_train.long(), epochs=5000, lr=0.001)
                  acc, prec, rec, f1 = test_logistic_error_detector_seperately(X_test, Y_pred_test.long(), Y_true_test.long(), model)
             elif det_type == "circular_seperately":
-                 model = train_circular_error_detector_seperately(X_train, Y_pred_train, Y_true_train, epochs=2000, lr=0.001)
+                 model = train_circular_error_detector_seperately(X_train, Y_pred_train, Y_true_train, epochs=5000, lr=0.001)
                  acc, prec, rec, f1 = test_circular_error_detector_seperately(X_test, Y_pred_test, Y_true_test, model)
 
             error_results[det_type].append((acc, prec, rec, f1, model))
@@ -471,14 +479,16 @@ def main():
                 "type": "error_detector"
             })
             
-            # Check Best for error detection
-            # Using Accuracy as requested, though F1 is available.
-            if acc > results_by_task["error_detection"]["best"]['score']:
-                results_by_task["error_detection"]["best"]['score'] = acc
-                results_by_task["error_detection"]["best"]['model'] = deepcopy(model)
-                results_by_task["error_detection"]["best"]['filename'] = f"error_detector_{det_type}_{data_name}_{args.model_name}_best_layer_{layer_idx}.pt"
-                results_by_task["error_detection"]["best"]['architecture'] = det_type
-                results_by_task["error_detection"]["best"]['layer_idx'] = layer_idx
+            # Check Best for error detection per detector type (using F1 to avoid selecting degenerate majority-class models)
+            best_per_type = results_by_task["error_detection"]["best_per_type"]
+            if det_type not in best_per_type:
+                best_per_type[det_type] = {'score': -1.0, 'model': None, 'filename': None, 'architecture': None}
+            if f1 > best_per_type[det_type]['score']:
+                best_per_type[det_type]['score'] = f1
+                best_per_type[det_type]['model'] = deepcopy(model)
+                best_per_type[det_type]['filename'] = f"error_detector_{det_type}_{data_name}_{args.model_name}_best_layer_{layer_idx}.pt"
+                best_per_type[det_type]['architecture'] = det_type
+                best_per_type[det_type]['layer_idx'] = layer_idx
 
         print(f"Best F1 for {det_type}: {max([x[3] for x in error_results[det_type]]):.4f}")
 
@@ -502,19 +512,29 @@ def main():
             json.dump(data["meta"], f, indent=2)
         print(f"Saved metadata to {metadata_path}")
         
-        # 2. Save Best Model
-        if data["best"]['model'] is not None:
+        # 2. Save Best Model (for gt_probe and output_probe)
+        if task_key != "error_detection" and data.get("best", {}).get('model') is not None:
             best_model_path = os.path.join(base_folder, data["best"]['filename'])
             torch.save(data["best"]['model'], best_model_path)
-            print(f"Saved BEST model for {task_key} (Score: {data['best']['score']:.4f}) to {best_model_path}")
-        else:
+            print(f"Saved BEST model for {task_key} (Accuracy: {data['best']['score']:.4f}) to {best_model_path}")
+        elif task_key != "error_detection":
             print(f"No best model found for {task_key}.")
             
-    # 4. Save Detailed Results for Best Error Detector
-    best_err = results_by_task["error_detection"]["best"]
-    if best_err['model'] is not None:
+    # 3. Save Best Models and Detailed Results for Each Error Detector Type
+    best_per_type = results_by_task["error_detection"].get("best_per_type", {})
+    for det_type, best_err in best_per_type.items():
+        if best_err['model'] is None:
+            print(f"No best model found for error detector: {det_type}.")
+            continue
+            
+        # Save best model
+        best_model_path = os.path.join(base_folder, best_err['filename'])
+        torch.save(best_err['model'], best_model_path)
+        print(f"Saved BEST model for error_detection/{det_type} (F1: {best_err['score']:.4f}) to {best_model_path}")
+        
+        # Generate detailed results
         print(f"\n=== Generating Detailed Results for Best Error Detector ===")
-        print(f"Architecture: {best_err['architecture']}, Layer: {best_err['layer_idx']}, Accuracy: {best_err['score']:.4f}")
+        print(f"Architecture: {best_err['architecture']}, Layer: {best_err['layer_idx']}, Best F1: {best_err['score']:.4f}")
         
         detailed_results = evaluate_detector_detailed(
             best_err['model'], 

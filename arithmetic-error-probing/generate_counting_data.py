@@ -99,8 +99,12 @@ def main():
     parser.add_argument("--shapes", nargs="+", default=["circle", "square", "triangle"], help="List of available shapes.")
     parser.add_argument("--color_mode", type=str, choices=["sing_color", "diff_color"], default="sing_color", help="Color mode.")
     parser.add_argument("--shape_mode", type=str, choices=["sing_shape", "diff_shape"], default="diff_shape", help="Shape mode.")
+    parser.add_argument("--seed", type=int, default=42, help="Random seed for reproducibility.")
     
     args = parser.parse_args()
+    
+    # Set seed for reproducibility
+    random.seed(args.seed)
     
     # Determine output directory if not provided
     if args.output_dir is None:

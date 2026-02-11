@@ -2,7 +2,9 @@ import torch
 import os
 import json
 import sys
+import random
 import argparse
+import numpy as np
 from tqdm import tqdm
 from transformers import AutoProcessor, AutoModelForCausalLM
 from PIL import Image
@@ -51,12 +53,23 @@ def process_vision_info_fallback(messages):
                     videos.append(item["video"])
     return images, videos
 
+def seed_everything(seed):
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    torch.cuda.manual_seed_all(seed)
+    torch.backends.cudnn.deterministic = True
+    torch.backends.cudnn.benchmark = False
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--model_id", type=str, default="Qwen/Qwen3-VL-2B-Instruct", help="HuggingFace model ID")
     parser.add_argument("--data_dir", type=str, default="data/sing_col_sing_shape", help="Path to data directory")
     parser.add_argument("--batch_size", type=int, default=8, help="Batch size")
+    parser.add_argument("--seed", type=int, default=42, help="Random seed")
     args = parser.parse_args()
+
+    seed_everything(args.seed)
     
     MODEL_ID = args.model_id
     data_dir = args.data_dir
@@ -146,7 +159,7 @@ def main():
                         image_path = alt_path
             
             image_path = os.path.abspath(image_path)
-            shape = item['shape']
+            #shape = item['shape']
             
             # Construct prompt
             messages = [
@@ -161,7 +174,7 @@ def main():
                             "type": "image",
                             "image": image_path,
                         },
-                        {"type": "text", "text": f"How many {shape}s are in this image? Answer:"},
+                        {"type": "text", "text": f"How many object(s) are in this image? Answer:"},
                     ],
                 }
             ]
@@ -232,7 +245,7 @@ def main():
                         "role": "user",
                         "content": [
                             {"type": "image", "image": image_path},
-                            {"type": "text", "text": f"How many {item['shape']}s are in this image? Answer:"},
+                            {"type": "text", "text": f"How many object(s) are in this image? Answer:"},
                         ],
                     }
                 ]
