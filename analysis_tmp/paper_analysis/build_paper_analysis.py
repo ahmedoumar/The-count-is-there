@@ -1,0 +1,1694 @@
+#!/usr/bin/env python3
+"""Build full paper analysis bundle for detector-guided correction and probe results."""
+
+from __future__ import annotations
+
+import argparse
+import glob
+import itertools
+import json
+import math
+import os
+import re
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Dict, Iterable, List, Optional, Sequence, Tuple
+
+os.environ.setdefault("MPLCONFIGDIR", "/tmp/matplotlib")
+
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+from plots_style import apply_plot_style, close_fig, savefig_both
+
+try:
+    import seaborn as sns
+except Exception:  # pragma: no cover
+    sns = None
+
+
+CORRECTION_FILE_RE = re.compile(
+    r"self_correction_results__msg_stronger__source_error_detector_detailed_results_"
+    r"(mlp|circular_seperately|logistic_seperately|circular_jointly)_"
+    r"(diff_col_diff_shape|sing_col_diff_shape|sing_col_sing_shape)_(.+)\.json$"
+)
+
+NOHUP_FILE_RE = re.compile(
+    r"nohup_2K_seed_(\d+)_(.+?)_(diff_col_diff_shape|sing_col_diff_shape|sing_col_sing_shape)\.out$"
+)
+
+PROBE_FILE_RE = re.compile(
+    r"test_(linear|logistic|circular|mlp)_metadata_"
+    r"(gt_probe|output_probe)_"
+    r"(diff_col_diff_shape|sing_col_diff_shape|sing_col_sing_shape)_"
+    r"(InternVL2-4B|Qwen3-VL-2B-Instruct|Qwen3-VL-8B-Instruct)\.json$"
+)
+
+DETECTOR_LAYER_FILE_RE = re.compile(
+    r"test_(mlp|circular_seperately|logistic_seperately|circular_jointly)_metadata_error_detection_"
+    r"(diff_col_diff_shape|sing_col_diff_shape|sing_col_sing_shape)_"
+    r"(InternVL2-4B|Qwen3-VL-2B-Instruct|Qwen3-VL-8B-Instruct)\.json$"
+)
+
+MODEL_SLUG_MAP = {
+    "Qwen_Qwen3-VL-2B-Instruct": "Qwen3-VL-2B-Instruct",
+    "Qwen_Qwen3-VL-8B-Instruct": "Qwen3-VL-8B-Instruct",
+    "OpenGVLab_InternVL2-4B": "InternVL2-4B",
+}
+
+DATASET_ORDER = ["diff_col_diff_shape", "sing_col_diff_shape", "sing_col_sing_shape"]
+DETECTOR_ORDER = ["mlp", "logistic_seperately", "circular_jointly", "circular_seperately"]
+PROBE_ARCH_ORDER = ["linear", "logistic", "circular", "mlp"]
+MODEL_ORDER = ["Qwen3-VL-2B-Instruct", "InternVL2-4B", "Qwen3-VL-8B-Instruct"]
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Build paper analysis bundle.")
+    parser.add_argument(
+        "--seed_results_glob",
+        default="arithmetic-error-probing/probing_results_SEED_*",
+        help="Glob for 2K seed result directories.",
+    )
+    parser.add_argument(
+        "--nohup_glob",
+        default="nohup_2K_seed_*.out",
+        help="Glob for nohup logs.",
+    )
+    parser.add_argument(
+        "--epoch2k_dir",
+        default="arithmetic-error-probing/probing_results_2K_epochs_seed_42",
+        help="2K epoch comparison directory.",
+    )
+    parser.add_argument(
+        "--epoch10k_dir",
+        default="arithmetic-error-probing/probing_results_10K_epochs_seed_42",
+        help="10K epoch comparison directory.",
+    )
+    parser.add_argument(
+        "--out_dir",
+        default="analysis_tmp/paper_analysis",
+        help="Output directory for tables, json, and plots.",
+    )
+    parser.add_argument(
+        "--bootstrap_samples",
+        type=int,
+        default=10000,
+        help="Number of bootstrap samples.",
+    )
+    parser.add_argument(
+        "--perm_samples",
+        type=int,
+        default=200000,
+        help="Number of permutation samples.",
+    )
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=20260218,
+        help="Random seed for all stochastic analyses.",
+    )
+    return parser.parse_args()
+
+
+def _safe_float(x: object) -> float:
+    try:
+        return float(x)
+    except Exception:
+        return float("nan")
+
+
+def _safe_int(x: object) -> int:
+    try:
+        return int(x)
+    except Exception:
+        return 0
+
+
+def _order_model_col(df: pd.DataFrame, col: str = "model") -> pd.DataFrame:
+    """Return a copy with model column set to the global ordered categorical."""
+    if col not in df.columns:
+        return df.copy()
+    out = df.copy()
+    out[col] = pd.Categorical(out[col], categories=MODEL_ORDER, ordered=True)
+    return out
+
+
+def _count_corrected_tp(details: Sequence[dict]) -> int:
+    corrected = 0
+    for d in details:
+        was_correct = d.get("was_correct")
+        is_now_correct = d.get("is_now_correct")
+        status = d.get("status")
+        if was_correct is False and is_now_correct is True:
+            corrected += 1
+        elif status == "corrected":
+            corrected += 1
+    return corrected
+
+
+def _count_preserved_fp(details: Sequence[dict]) -> int:
+    preserved = 0
+    for d in details:
+        was_correct = d.get("was_correct")
+        is_now_correct = d.get("is_now_correct")
+        status = d.get("status")
+        if was_correct is True and is_now_correct is True:
+            preserved += 1
+        elif status != "error" and d.get("corrected_value") == d.get("expected_value"):
+            preserved += 1
+    return preserved
+
+
+def _count_introduced_errors_fp(details: Sequence[dict]) -> int:
+    introduced = 0
+    for d in details:
+        was_correct = d.get("was_correct")
+        is_now_correct = d.get("is_now_correct")
+        status = d.get("status")
+        if was_correct is True and is_now_correct is False:
+            introduced += 1
+        elif status != "error" and d.get("corrected_value") != d.get("expected_value"):
+            introduced += 1
+    return introduced
+
+
+def parse_correction_runs(seed_results_glob: str) -> pd.DataFrame:
+    rows: List[dict] = []
+    seed_dirs = sorted(glob.glob(seed_results_glob))
+    for seed_dir in seed_dirs:
+        seed_dir_p = Path(seed_dir)
+        seed_match = re.search(r"SEED_(\d+)$", seed_dir_p.name)
+        if not seed_match:
+            continue
+        seed = int(seed_match.group(1))
+        for p in sorted(seed_dir_p.glob("self_correction_results__msg_stronger__source_error_detector_detailed_results_*.json")):
+            m = CORRECTION_FILE_RE.match(p.name)
+            if not m:
+                continue
+            detector, dataset, model = m.groups()
+            with p.open("r") as f:
+                payload = json.load(f)
+
+            counts = payload.get("counts", {})
+            metrics = payload.get("metrics", {})
+            tp_details = payload.get("true_positives_correction", [])
+            fp_details = payload.get("false_positives_correction", [])
+
+            tp = _safe_int(counts.get("tp"))
+            fp = _safe_int(counts.get("fp"))
+            tn = _safe_int(counts.get("tn"))
+            fn = _safe_int(counts.get("fn"))
+            total = _safe_int(counts.get("total"))
+
+            acc_before = _safe_float(metrics.get("accuracy_before"))
+            acc_after = _safe_float(metrics.get("accuracy_after"))
+            tp_rate = _safe_float(metrics.get("tp_correction_rate"))
+            fp_pres_rate = _safe_float(metrics.get("fp_preservation_rate"))
+
+            corrected_tp = _count_corrected_tp(tp_details)
+            preserved_fp = _count_preserved_fp(fp_details)
+            introduced_fp_errors = _count_introduced_errors_fp(fp_details)
+
+            # Sanity fallback from counts if details parsing failed.
+            if corrected_tp == 0 and tp > 0 and not math.isnan(tp_rate):
+                corrected_tp = int(round(tp_rate * tp))
+            if preserved_fp == 0 and fp > 0 and not math.isnan(fp_pres_rate):
+                preserved_fp = int(round(fp_pres_rate * fp))
+
+            net_gain = corrected_tp - introduced_fp_errors
+            delta_acc_pp = (acc_after - acc_before) * 100.0
+            combined_pct = (0.7 * tp_rate + 0.3 * fp_pres_rate) * 100.0
+
+            p_improve, p_two_sided = mcnemar_exact(introduced_fp_errors, corrected_tp)
+
+            rows.append(
+                {
+                    "seed": seed,
+                    "model": model,
+                    "dataset": dataset,
+                    "detector": detector,
+                    "source_file": str(p),
+                    "tp": tp,
+                    "fp": fp,
+                    "tn": tn,
+                    "fn": fn,
+                    "total": total,
+                    "accuracy_before": acc_before,
+                    "accuracy_after": acc_after,
+                    "delta_acc_pp": delta_acc_pp,
+                    "tp_correction_rate": tp_rate,
+                    "tp_correction_rate_pct": tp_rate * 100.0,
+                    "fp_preservation_rate": fp_pres_rate,
+                    "fp_preservation_rate_pct": fp_pres_rate * 100.0,
+                    "combined_effectiveness_pct": combined_pct,
+                    "corrected_tp": corrected_tp,
+                    "preserved_fp": preserved_fp,
+                    "introduced_fp_errors": introduced_fp_errors,
+                    "net_gain": net_gain,
+                    "mcnemar_p_improve": p_improve,
+                    "mcnemar_p_two_sided": p_two_sided,
+                }
+            )
+
+    df = pd.DataFrame(rows)
+    if not df.empty:
+        df = df.sort_values(["model", "dataset", "detector", "seed"]).reset_index(drop=True)
+    return df
+
+
+def parse_nohup_logs(nohup_glob: str) -> pd.DataFrame:
+    rows: List[dict] = []
+    for path in sorted(glob.glob(nohup_glob)):
+        p = Path(path)
+        m = NOHUP_FILE_RE.match(p.name)
+        if not m:
+            continue
+        seed = int(m.group(1))
+        model_slug = m.group(2)
+        dataset = m.group(3)
+        model = MODEL_SLUG_MAP.get(model_slug, model_slug)
+
+        text = p.read_text(errors="ignore")
+
+        model_line = re.search(r"Model Name \(for files\):\s*(.+)", text)
+        if model_line:
+            model = model_line.group(1).strip()
+
+        loaded_vals = sorted({int(x) for x in re.findall(r"Loaded\s+(\d+)\s+samples\.", text)})
+        split_match = re.search(r"Train size:\s*(\d+),\s*Test size:\s*(\d+)", text)
+        train_size = int(split_match.group(1)) if split_match else np.nan
+        test_size = int(split_match.group(2)) if split_match else np.nan
+        layers_vals = sorted({int(x) for x in re.findall(r"Detected\s+(\d+)\s+layers\.", text)})
+
+        best_f1 = {k: np.nan for k in DETECTOR_ORDER}
+        for det, val in re.findall(
+            r"Best F1 for (mlp|circular_seperately|logistic_seperately|circular_jointly):\s*([0-9]*\.?[0-9]+)",
+            text,
+        ):
+            best_f1[det] = float(val)
+
+        rows.append(
+            {
+                "seed": seed,
+                "model": model,
+                "dataset": dataset,
+                "log_file": str(p),
+                "all_tasks_finished": "All tasks finished." in text,
+                "has_traceback": "Traceback (most recent call last)" in text,
+                "failure_stage_count": len(re.findall(r"failed, continuing", text, flags=re.IGNORECASE)),
+                "loaded_samples_values": json.dumps(loaded_vals),
+                "loaded_samples": loaded_vals[0] if loaded_vals else np.nan,
+                "train_size": train_size,
+                "test_size": test_size,
+                "layers_values": json.dumps(layers_vals),
+                "layers": layers_vals[0] if layers_vals else np.nan,
+                "best_f1_mlp": best_f1["mlp"],
+                "best_f1_logistic_seperately": best_f1["logistic_seperately"],
+                "best_f1_circular_jointly": best_f1["circular_jointly"],
+                "best_f1_circular_seperately": best_f1["circular_seperately"],
+            }
+        )
+
+    df = pd.DataFrame(rows)
+    if not df.empty:
+        df = df.sort_values(["model", "dataset", "seed"]).reset_index(drop=True)
+    return df
+
+
+def parse_probe_metadata(seed_results_glob: str) -> Tuple[pd.DataFrame, pd.DataFrame]:
+    layer_rows: List[dict] = []
+    summary_rows: List[dict] = []
+    for seed_dir in sorted(glob.glob(seed_results_glob)):
+        seed_dir_p = Path(seed_dir)
+        seed_match = re.search(r"SEED_(\d+)$", seed_dir_p.name)
+        if not seed_match:
+            continue
+        seed = int(seed_match.group(1))
+        for p in sorted(seed_dir_p.glob("test_*_metadata_*_probe_*.json")):
+            m = PROBE_FILE_RE.match(p.name)
+            if not m:
+                continue
+            arch, task, dataset, model = m.groups()
+            with p.open("r") as f:
+                payload = json.load(f)
+            if not isinstance(payload, list) or not payload:
+                continue
+
+            tmp = []
+            for row in payload:
+                layer = _safe_int(row.get("layer"))
+                acc = _safe_float(row.get("accuracy"))
+                if math.isnan(acc):
+                    continue
+                out = {
+                    "seed": seed,
+                    "model": model,
+                    "dataset": dataset,
+                    "architecture": arch,
+                    "task": task,
+                    "layer": layer,
+                    "accuracy": acc,
+                    "source_file": str(p),
+                }
+                tmp.append(out)
+                layer_rows.append(out)
+
+            if not tmp:
+                continue
+
+            tmp_df = pd.DataFrame(tmp).sort_values(["accuracy", "layer"], ascending=[False, True])
+            best = tmp_df.iloc[0]
+            final = tmp_df.sort_values("layer").iloc[-1]
+            summary_rows.append(
+                {
+                    "seed": seed,
+                    "model": model,
+                    "dataset": dataset,
+                    "architecture": arch,
+                    "task": task,
+                    "best_layer": int(best["layer"]),
+                    "best_accuracy": float(best["accuracy"]),
+                    "mean_layer_accuracy": float(tmp_df["accuracy"].mean()),
+                    "final_layer": int(final["layer"]),
+                    "final_layer_accuracy": float(final["accuracy"]),
+                    "num_layers": int(tmp_df["layer"].nunique()),
+                    "source_file": str(p),
+                }
+            )
+
+    return pd.DataFrame(layer_rows), pd.DataFrame(summary_rows)
+
+
+def parse_detector_layer_metadata(seed_results_glob: str) -> pd.DataFrame:
+    rows: List[dict] = []
+    for seed_dir in sorted(glob.glob(seed_results_glob)):
+        seed_dir_p = Path(seed_dir)
+        seed_match = re.search(r"SEED_(\d+)$", seed_dir_p.name)
+        if not seed_match:
+            continue
+        seed = int(seed_match.group(1))
+        for p in sorted(seed_dir_p.glob("test_*_metadata_error_detection_*.json")):
+            m = DETECTOR_LAYER_FILE_RE.match(p.name)
+            if not m:
+                continue
+            detector, dataset, model = m.groups()
+            with p.open("r") as f:
+                payload = json.load(f)
+            for row in payload:
+                rows.append(
+                    {
+                        "seed": seed,
+                        "model": model,
+                        "dataset": dataset,
+                        "detector": detector,
+                        "layer": _safe_int(row.get("layer")),
+                        "accuracy": _safe_float(row.get("accuracy")),
+                        "precision": _safe_float(row.get("precision")),
+                        "recall": _safe_float(row.get("recall")),
+                        "f1": _safe_float(row.get("f1")),
+                        "source_file": str(p),
+                    }
+                )
+    return pd.DataFrame(rows)
+
+
+def parse_epoch_comparison(epoch2k_dir: str, epoch10k_dir: str) -> pd.DataFrame:
+    def collect(base_dir: str) -> Dict[Tuple[str, str, str], float]:
+        out: Dict[Tuple[str, str, str], float] = {}
+        for p in sorted(Path(base_dir).glob("self_correction_results__msg_stronger__source_error_detector_detailed_results_*.json")):
+            m = CORRECTION_FILE_RE.match(p.name)
+            if not m:
+                continue
+            det, dataset, model = m.groups()
+            payload = json.loads(p.read_text())
+            before = _safe_float(payload.get("metrics", {}).get("accuracy_before"))
+            after = _safe_float(payload.get("metrics", {}).get("accuracy_after"))
+            out[(model, dataset, det)] = (after - before) * 100.0
+        return out
+
+    d2k = collect(epoch2k_dir)
+    d10k = collect(epoch10k_dir)
+
+    rows = []
+    models = sorted({k[0] for k in set(d2k.keys()) | set(d10k.keys())})
+    datasets = DATASET_ORDER
+    detectors = DETECTOR_ORDER
+    for model, dataset, det in itertools.product(models, datasets, detectors):
+        v2k = d2k.get((model, dataset, det), np.nan)
+        v10k = d10k.get((model, dataset, det), np.nan)
+        rows.append(
+            {
+                "model": model,
+                "dataset": dataset,
+                "detector": det,
+                "delta_2k_pp": v2k,
+                "delta_10k_pp": v10k,
+                "change_10k_minus_2k_pp": (v10k - v2k) if not (math.isnan(v2k) or math.isnan(v10k)) else np.nan,
+                "is_missing_2k": bool(math.isnan(v2k)),
+                "is_missing_10k": bool(math.isnan(v10k)),
+            }
+        )
+    return pd.DataFrame(rows)
+
+
+def binom_pmf_half(n: int, k: int) -> float:
+    return math.comb(n, k) * (0.5**n)
+
+
+def binom_tail_ge_half(n: int, k: int) -> float:
+    return sum(binom_pmf_half(n, i) for i in range(k, n + 1))
+
+
+def mcnemar_exact(b: int, c: int) -> Tuple[float, float]:
+    n = int(b + c)
+    if n <= 0:
+        return 1.0, 1.0
+
+    # One-sided: H1 c > b
+    p_improve = binom_tail_ge_half(n, int(c))
+
+    # Two-sided exact binomial (same convention as binomtest).
+    k = int(c)
+    p_obs = binom_pmf_half(n, k)
+    p_two = sum(binom_pmf_half(n, i) for i in range(n + 1) if binom_pmf_half(n, i) <= p_obs + 1e-15)
+    p_two = min(1.0, p_two)
+    return float(p_improve), float(p_two)
+
+
+def benjamini_hochberg(pvals: Sequence[float]) -> List[float]:
+    p = np.asarray(pvals, dtype=float)
+    n = len(p)
+    if n == 0:
+        return []
+    order = np.argsort(np.nan_to_num(p, nan=np.inf))
+    ranked = p[order]
+    q = np.full(n, np.nan, dtype=float)
+
+    valid_mask = ~np.isnan(ranked)
+    valid = ranked[valid_mask]
+    m = len(valid)
+    if m == 0:
+        return q.tolist()
+
+    adj = np.empty(m, dtype=float)
+    for i in range(m):
+        adj[i] = valid[i] * m / (i + 1)
+    for i in range(m - 2, -1, -1):
+        adj[i] = min(adj[i], adj[i + 1])
+    adj = np.clip(adj, 0, 1)
+
+    q_valid = np.full_like(ranked, np.nan, dtype=float)
+    q_valid[np.where(valid_mask)[0]] = adj
+    q[order] = q_valid
+    return q.tolist()
+
+
+def bootstrap_mean_ci(values: Sequence[float], n_boot: int, rng: np.random.Generator) -> Tuple[float, float, float]:
+    arr = np.asarray(values, dtype=float)
+    arr = arr[~np.isnan(arr)]
+    if arr.size == 0:
+        return (np.nan, np.nan, np.nan)
+    if arr.size == 1:
+        return (float(arr[0]), float(arr[0]), float(arr[0]))
+    idx = rng.integers(0, arr.size, size=(n_boot, arr.size))
+    means = arr[idx].mean(axis=1)
+    return float(arr.mean()), float(np.percentile(means, 2.5)), float(np.percentile(means, 97.5))
+
+
+def paired_permutation_test(
+    x: Sequence[float], y: Sequence[float], draws: int, rng: np.random.Generator
+) -> Tuple[float, float]:
+    xv = np.asarray(x, dtype=float)
+    yv = np.asarray(y, dtype=float)
+    mask = ~(np.isnan(xv) | np.isnan(yv))
+    d = xv[mask] - yv[mask]
+    n = d.size
+    if n == 0:
+        return (np.nan, np.nan)
+    obs = float(d.mean())
+
+    if n <= 20:
+        total = 1 << n
+        ge = 0
+        for mask_bits in range(total):
+            s = np.ones(n, dtype=float)
+            for i in range(n):
+                if (mask_bits >> i) & 1:
+                    s[i] = -1.0
+            val = float((s * d).mean())
+            if abs(val) >= abs(obs) - 1e-15:
+                ge += 1
+        p = ge / total
+        return (obs, float(p))
+
+    ge = 0
+    done = 0
+    chunk = 10000
+    while done < draws:
+        c = min(chunk, draws - done)
+        signs = rng.choice([-1.0, 1.0], size=(c, n))
+        vals = (signs * d).mean(axis=1)
+        ge += int(np.sum(np.abs(vals) >= abs(obs) - 1e-15))
+        done += c
+
+    p = (ge + 1) / (draws + 1)
+    return (obs, float(p))
+
+
+def sign_test(wins: int, losses: int) -> float:
+    n = wins + losses
+    if n == 0:
+        return np.nan
+    k = min(wins, losses)
+    tail = sum(binom_pmf_half(n, i) for i in range(0, k + 1))
+    p = min(1.0, 2.0 * tail)
+    return float(p)
+
+
+def rankdata_average(arr: Sequence[float]) -> np.ndarray:
+    s = pd.Series(arr)
+    return s.rank(method="average").to_numpy(dtype=float)
+
+
+def pearson_corr(x: np.ndarray, y: np.ndarray) -> float:
+    x = np.asarray(x, dtype=float)
+    y = np.asarray(y, dtype=float)
+    if x.size == 0:
+        return np.nan
+    x = x - x.mean()
+    y = y - y.mean()
+    denom = np.sqrt(np.sum(x * x) * np.sum(y * y))
+    if denom == 0:
+        return np.nan
+    return float(np.sum(x * y) / denom)
+
+
+def spearman_with_permutation(
+    x: Sequence[float], y: Sequence[float], draws: int, rng: np.random.Generator
+) -> Tuple[float, float, int]:
+    xv = np.asarray(x, dtype=float)
+    yv = np.asarray(y, dtype=float)
+    mask = ~(np.isnan(xv) | np.isnan(yv))
+    xv = xv[mask]
+    yv = yv[mask]
+    n = xv.size
+    if n == 0:
+        return (np.nan, np.nan, 0)
+
+    rx = rankdata_average(xv)
+    ry = rankdata_average(yv)
+    obs = pearson_corr(rx, ry)
+
+    zx = (rx - rx.mean()) / (rx.std(ddof=0) + 1e-12)
+    zy = (ry - ry.mean()) / (ry.std(ddof=0) + 1e-12)
+
+    ge = 0
+    done = 0
+    chunk = 2000
+    while done < draws:
+        c = min(chunk, draws - done)
+        # Build random permutations via argsort(random matrix) for speed.
+        perm_idx = np.argsort(rng.random((c, n)), axis=1)
+        zy_perm = zy[perm_idx]
+        vals = np.mean(zy_perm * zx[None, :], axis=1)
+        ge += int(np.sum(np.abs(vals) >= abs(obs) - 1e-15))
+        done += c
+
+    p = (ge + 1) / (draws + 1)
+    return (float(obs), float(p), int(n))
+
+
+def summarize_with_ci(
+    df: pd.DataFrame,
+    group_cols: Sequence[str],
+    metric_cols: Sequence[str],
+    n_boot: int,
+    rng: np.random.Generator,
+) -> pd.DataFrame:
+    rows: List[dict] = []
+    for keys, g in df.groupby(list(group_cols), dropna=False):
+        if not isinstance(keys, tuple):
+            keys = (keys,)
+        row = {k: v for k, v in zip(group_cols, keys)}
+        row["n"] = int(len(g))
+        for m in metric_cols:
+            vals = g[m].to_numpy(dtype=float)
+            mean, lo, hi = bootstrap_mean_ci(vals, n_boot=n_boot, rng=rng)
+            row[f"{m}_mean"] = mean
+            row[f"{m}_sd"] = float(np.nanstd(vals, ddof=1)) if np.sum(~np.isnan(vals)) > 1 else 0.0
+            row[f"{m}_ci_low"] = lo
+            row[f"{m}_ci_high"] = hi
+        rows.append(row)
+    return pd.DataFrame(rows)
+
+
+def run_pairwise_tests(
+    df: pd.DataFrame,
+    category_col: str,
+    unit_cols: Sequence[str],
+    metric_cols: Sequence[str],
+    draws: int,
+    rng: np.random.Generator,
+    family_name: str,
+) -> pd.DataFrame:
+    cats = sorted(df[category_col].dropna().unique().tolist())
+    rows: List[dict] = []
+
+    for left, right in itertools.combinations(cats, 2):
+        row = {"family": family_name, "left": left, "right": right}
+        for metric in metric_cols:
+            pivot = df.pivot_table(index=list(unit_cols), columns=category_col, values=metric, aggfunc="mean")
+            if left not in pivot.columns or right not in pivot.columns:
+                row[f"{metric}_n"] = 0
+                row[f"{metric}_mean_diff_left_minus_right"] = np.nan
+                row[f"{metric}_perm_p"] = np.nan
+                row[f"{metric}_wins_left"] = 0
+                row[f"{metric}_wins_right"] = 0
+                row[f"{metric}_ties"] = 0
+                row[f"{metric}_sign_p"] = np.nan
+                continue
+
+            pair = pivot[[left, right]].dropna()
+            x = pair[left].to_numpy(dtype=float)
+            y = pair[right].to_numpy(dtype=float)
+            diff = x - y
+            wins = int(np.sum(diff > 0))
+            losses = int(np.sum(diff < 0))
+            ties = int(np.sum(diff == 0))
+            sign_p = sign_test(wins, losses)
+            obs, p_perm = paired_permutation_test(x, y, draws=draws, rng=rng)
+
+            row[f"{metric}_n"] = int(len(pair))
+            row[f"{metric}_mean_diff_left_minus_right"] = obs
+            row[f"{metric}_perm_p"] = p_perm
+            row[f"{metric}_wins_left"] = wins
+            row[f"{metric}_wins_right"] = losses
+            row[f"{metric}_ties"] = ties
+            row[f"{metric}_sign_p"] = sign_p
+
+        rows.append(row)
+
+    out = pd.DataFrame(rows)
+    if out.empty:
+        return out
+
+    # BH correction per metric within this family.
+    for metric in metric_cols:
+        p_col = f"{metric}_perm_p"
+        q_col = f"{metric}_perm_q_bh"
+        out[q_col] = benjamini_hochberg(out[p_col].tolist())
+    return out
+
+
+def attach_detector_f1(run_df: pd.DataFrame, nohup_df: pd.DataFrame) -> pd.DataFrame:
+    merged = run_df.merge(
+        nohup_df,
+        on=["seed", "model", "dataset"],
+        how="left",
+        validate="many_to_one",
+    )
+
+    best_f1 = []
+    for _, row in merged.iterrows():
+        det = row["detector"]
+        best_f1.append(row.get(f"best_f1_{det}", np.nan))
+    merged["detector_best_f1"] = best_f1
+    return merged
+
+
+def build_probe_to_correction_links(run_df: pd.DataFrame, probe_best_df: pd.DataFrame) -> pd.DataFrame:
+    corr_aggr = (
+        run_df.groupby(["seed", "model", "dataset"], as_index=False)
+        .agg(
+            correction_mean_delta_pp=("delta_acc_pp", "mean"),
+            correction_mean_combined_pct=("combined_effectiveness_pct", "mean"),
+        )
+    )
+
+    probe_aggr = (
+        probe_best_df.groupby(["seed", "model", "dataset", "task"], as_index=False)
+        .agg(
+            task_mean_best_acc=("best_accuracy", "mean"),
+            task_mean_best_layer=("best_layer", "mean"),
+        )
+    )
+
+    pivot = probe_aggr.pivot_table(
+        index=["seed", "model", "dataset"],
+        columns="task",
+        values=["task_mean_best_acc", "task_mean_best_layer"],
+    )
+    pivot.columns = [f"{a}_{b}" for a, b in pivot.columns]
+    pivot = pivot.reset_index()
+
+    merged = corr_aggr.merge(pivot, on=["seed", "model", "dataset"], how="left")
+    merged["gt_minus_output_best_acc"] = (
+        merged.get("task_mean_best_acc_gt_probe", np.nan)
+        - merged.get("task_mean_best_acc_output_probe", np.nan)
+    )
+    return merged
+
+
+def draw_detector_plots(
+    run_df: pd.DataFrame,
+    summary_global_df: pd.DataFrame,
+    summary_mdd_df: pd.DataFrame,
+    out_dir: Path,
+) -> None:
+    plot_dir = out_dir / "plots"
+    apply_plot_style()
+    run_df = _order_model_col(run_df)
+    summary_mdd_df = _order_model_col(summary_mdd_df)
+
+    # 1) Global forest-style error bar plot.
+    fig, ax = plt.subplots(figsize=(7.0, 3.6))
+    data = summary_global_df.sort_values("delta_acc_pp_mean")
+    y = np.arange(len(data))
+    ax.errorbar(
+        data["delta_acc_pp_mean"],
+        y,
+        xerr=[
+            data["delta_acc_pp_mean"] - data["delta_acc_pp_ci_low"],
+            data["delta_acc_pp_ci_high"] - data["delta_acc_pp_mean"],
+        ],
+        fmt="o",
+        capsize=3,
+        color="#1f77b4",
+    )
+    ax.set_yticks(y)
+    ax.set_yticklabels(data["detector"])
+    ax.set_xlabel("Delta Accuracy (pp)")
+    ax.set_title("Global Detector Effect (Mean with 95% Bootstrap CI)")
+    savefig_both(fig, plot_dir, "fig_detector_global_forest")
+    close_fig(fig)
+
+    # 2) Heatmap model+dataset x detector.
+    heat = summary_mdd_df.copy()
+    heat["dataset"] = pd.Categorical(heat["dataset"], categories=DATASET_ORDER, ordered=True)
+    heat = heat.sort_values(["model", "dataset", "detector"])
+    heat["row"] = heat["model"].astype(str) + " | " + heat["dataset"].astype(str)
+    desired_rows = [f"{m} | {d}" for m in MODEL_ORDER for d in DATASET_ORDER]
+    pv = heat.pivot_table(index="row", columns="detector", values="delta_acc_pp_mean", aggfunc="mean")
+    pv = pv.reindex(index=[r for r in desired_rows if r in pv.index], columns=DETECTOR_ORDER)
+    if sns is not None:
+        fig, ax = plt.subplots(figsize=(9.0, 5.2))
+        sns.heatmap(pv, annot=True, fmt=".2f", cmap="RdYlGn", center=0.0, ax=ax)
+        ax.set_title("Detector Delta Accuracy by Model/Dataset")
+        ax.set_xlabel("Detector")
+        ax.set_ylabel("Model | Dataset")
+        savefig_both(fig, plot_dir, "fig_detector_heatmap_model_dataset")
+        close_fig(fig)
+
+    # 3) F1 vs delta scatter.
+    p = run_df.dropna(subset=["detector_best_f1", "delta_acc_pp"]).copy()
+    fig, ax = plt.subplots(figsize=(6.5, 4.5))
+    if sns is not None:
+        sns.scatterplot(
+            data=p,
+            x="detector_best_f1",
+            y="delta_acc_pp",
+            hue="model",
+            hue_order=MODEL_ORDER,
+            style="detector",
+            style_order=DETECTOR_ORDER,
+            ax=ax,
+            alpha=0.8,
+        )
+    else:
+        for model, g in p.groupby("model"):
+            ax.scatter(g["detector_best_f1"], g["delta_acc_pp"], label=model, alpha=0.8)
+        ax.legend()
+    ax.set_xlabel("Best Detector F1 (from nohup)")
+    ax.set_ylabel("Delta Accuracy (pp)")
+    ax.set_title("Detector F1 vs Correction Gain")
+    savefig_both(fig, plot_dir, "fig_f1_vs_delta_scatter")
+    close_fig(fig)
+
+    # 4) TP/FP tradeoff.
+    fig, ax = plt.subplots(figsize=(6.8, 4.8))
+    if sns is not None:
+        sns.scatterplot(
+            data=run_df,
+            x="tp_correction_rate_pct",
+            y="fp_preservation_rate_pct",
+            hue="detector",
+            hue_order=DETECTOR_ORDER,
+            style="model",
+            style_order=MODEL_ORDER,
+            size="delta_acc_pp",
+            ax=ax,
+            alpha=0.85,
+        )
+    else:
+        for det, g in run_df.groupby("detector"):
+            ax.scatter(g["tp_correction_rate_pct"], g["fp_preservation_rate_pct"], label=det, alpha=0.7)
+        ax.legend()
+    ax.set_xlabel("TP Correction Rate (%)")
+    ax.set_ylabel("FP Preservation Rate (%)")
+    ax.set_title("TP/FP Tradeoff in Detector-Guided Correction")
+    savefig_both(fig, plot_dir, "fig_tp_fp_tradeoff")
+    close_fig(fig)
+
+
+def draw_probe_plots(
+    probe_layer_df: pd.DataFrame,
+    probe_best_df: pd.DataFrame,
+    probe_link_df: pd.DataFrame,
+    out_dir: Path,
+) -> None:
+    plot_dir = out_dir / "plots"
+    apply_plot_style()
+    probe_layer_df = _order_model_col(probe_layer_df)
+    probe_best_df = _order_model_col(probe_best_df)
+    probe_link_df = _order_model_col(probe_link_df)
+
+    task_order = ["gt_probe", "output_probe"]
+
+    # 1) Layerwise curves split by probe target task.
+    for task in task_order:
+        fig, axes = plt.subplots(1, 3, figsize=(14, 4), sharey=True)
+        for j, model in enumerate(MODEL_ORDER):
+            ax = axes[j]
+            sub = probe_layer_df[(probe_layer_df["task"] == task) & (probe_layer_df["model"] == model)]
+            if sub.empty:
+                ax.set_axis_off()
+                continue
+            if sns is not None:
+                sns.lineplot(
+                    data=sub,
+                    x="layer",
+                    y="accuracy",
+                    hue="architecture",
+                    hue_order=PROBE_ARCH_ORDER,
+                    estimator="mean",
+                    errorbar=("ci", 95),
+                    ax=ax,
+                )
+                if j > 0:
+                    leg = ax.get_legend()
+                    if leg is not None:
+                        leg.remove()
+            else:
+                for arch, g in sub.groupby("architecture"):
+                    g2 = g.groupby("layer", as_index=False)["accuracy"].mean()
+                    ax.plot(g2["layer"], g2["accuracy"], label=arch)
+                if j > 0:
+                    leg = ax.get_legend()
+                    if leg is not None:
+                        leg.remove()
+            ax.set_title(f"{model} | {task}")
+            ax.set_xlabel("Layer")
+            if j == 0:
+                ax.set_ylabel("Probe Accuracy")
+            else:
+                ax.set_ylabel("")
+        savefig_both(fig, plot_dir, f"fig_probe_layerwise_curves_{task}")
+        close_fig(fig)
+
+    # 1b) Layerwise curves split by probe target task and dataset.
+    for task in task_order:
+        for dataset in DATASET_ORDER:
+            fig, axes = plt.subplots(1, 3, figsize=(14, 4), sharey=True)
+            for j, model in enumerate(MODEL_ORDER):
+                ax = axes[j]
+                sub = probe_layer_df[
+                    (probe_layer_df["task"] == task)
+                    & (probe_layer_df["model"] == model)
+                    & (probe_layer_df["dataset"] == dataset)
+                ]
+                if sub.empty:
+                    ax.set_axis_off()
+                    continue
+                if sns is not None:
+                    sns.lineplot(
+                        data=sub,
+                        x="layer",
+                        y="accuracy",
+                        hue="architecture",
+                        hue_order=PROBE_ARCH_ORDER,
+                        estimator="mean",
+                        errorbar=("ci", 95),
+                        ax=ax,
+                    )
+                    if j > 0:
+                        leg = ax.get_legend()
+                        if leg is not None:
+                            leg.remove()
+                else:
+                    for arch, g in sub.groupby("architecture"):
+                        g2 = g.groupby("layer", as_index=False)["accuracy"].mean()
+                        ax.plot(g2["layer"], g2["accuracy"], label=arch)
+                    if j > 0:
+                        leg = ax.get_legend()
+                        if leg is not None:
+                            leg.remove()
+                ax.set_title(f"{model} | {task}")
+                ax.set_xlabel("Layer")
+                if j == 0:
+                    ax.set_ylabel("Probe Accuracy")
+                else:
+                    ax.set_ylabel("")
+            savefig_both(fig, plot_dir, f"fig_probe_layerwise_curves_{task}__{dataset}")
+            close_fig(fig)
+
+    # 2) Best accuracy bars split by probe target task.
+    for task in task_order:
+        fig, axes = plt.subplots(1, 3, figsize=(14, 4), sharey=True)
+        for j, model in enumerate(MODEL_ORDER):
+            ax = axes[j]
+            sub = probe_best_df[(probe_best_df["model"] == model) & (probe_best_df["task"] == task)]
+            if sns is not None:
+                sns.barplot(
+                    data=sub,
+                    x="architecture",
+                    y="best_accuracy",
+                    order=PROBE_ARCH_ORDER,
+                    errorbar=("ci", 95),
+                    ax=ax,
+                )
+            else:
+                means = sub.groupby("architecture")["best_accuracy"].mean().reindex(PROBE_ARCH_ORDER)
+                ax.bar(means.index, means.values)
+            ax.set_title(f"{model} | {task}")
+            ax.set_xlabel("Probe Architecture")
+            if j == 0:
+                ax.set_ylabel("Best-Layer Accuracy")
+            else:
+                ax.set_ylabel("")
+        savefig_both(fig, plot_dir, f"fig_probe_best_acc_bars_{task}")
+        close_fig(fig)
+
+    # 2b) Best accuracy bars split by probe target task and dataset.
+    for task in task_order:
+        for dataset in DATASET_ORDER:
+            fig, axes = plt.subplots(1, 3, figsize=(14, 4), sharey=True)
+            for j, model in enumerate(MODEL_ORDER):
+                ax = axes[j]
+                sub = probe_best_df[
+                    (probe_best_df["model"] == model)
+                    & (probe_best_df["task"] == task)
+                    & (probe_best_df["dataset"] == dataset)
+                ]
+                if sns is not None:
+                    sns.barplot(
+                        data=sub,
+                        x="architecture",
+                        y="best_accuracy",
+                        order=PROBE_ARCH_ORDER,
+                        errorbar=("ci", 95),
+                        ax=ax,
+                    )
+                else:
+                    means = sub.groupby("architecture")["best_accuracy"].mean().reindex(PROBE_ARCH_ORDER)
+                    ax.bar(means.index, means.values)
+                ax.set_title(f"{model} | {task}")
+                ax.set_xlabel("Probe Architecture")
+                if j == 0:
+                    ax.set_ylabel("Best-Layer Accuracy")
+                else:
+                    ax.set_ylabel("")
+            savefig_both(fig, plot_dir, f"fig_probe_best_acc_bars_{task}__{dataset}")
+            close_fig(fig)
+
+    # 3) GT - output heatmap.
+    gt = probe_best_df[probe_best_df["task"] == "gt_probe"]
+    out = probe_best_df[probe_best_df["task"] == "output_probe"]
+    merged = gt.merge(
+        out,
+        on=["seed", "model", "dataset", "architecture"],
+        suffixes=("_gt", "_out"),
+        how="inner",
+    )
+    merged["gap"] = merged["best_accuracy_gt"] - merged["best_accuracy_out"]
+    hm = (
+        merged.groupby(["model", "architecture", "dataset"], as_index=False)["gap"]
+        .mean()
+        .assign(row=lambda d: d["model"].astype(str) + " | " + d["architecture"].astype(str))
+        .pivot(index="row", columns="dataset", values="gap")
+    )
+    desired_rows = [f"{m} | {a}" for m in MODEL_ORDER for a in PROBE_ARCH_ORDER]
+    hm = hm.reindex(index=[r for r in desired_rows if r in hm.index], columns=DATASET_ORDER)
+    if sns is not None:
+        fig, ax = plt.subplots(figsize=(8.5, 6.5))
+        sns.heatmap(hm, annot=True, fmt=".3f", cmap="coolwarm", center=0.0, ax=ax)
+        ax.set_title("Best Accuracy Gap: gt_probe - output_probe")
+        savefig_both(fig, plot_dir, "fig_probe_gt_minus_output_heatmap")
+        close_fig(fig)
+
+    # 4) Best layer index distribution split by probe target task.
+    for task in task_order:
+        fig, axes = plt.subplots(1, 3, figsize=(14, 4), sharey=True)
+        for j, model in enumerate(MODEL_ORDER):
+            ax = axes[j]
+            sub = probe_best_df[(probe_best_df["model"] == model) & (probe_best_df["task"] == task)]
+            if sns is not None:
+                sns.boxplot(
+                    data=sub,
+                    x="architecture",
+                    y="best_layer",
+                    order=PROBE_ARCH_ORDER,
+                    ax=ax,
+                )
+            else:
+                for arch, g in sub.groupby("architecture"):
+                    ax.scatter([arch] * len(g), g["best_layer"], alpha=0.6)
+            ax.set_title(f"{model} | {task}")
+            if j == 0:
+                ax.set_ylabel("Best Layer Index")
+            else:
+                ax.set_ylabel("")
+            ax.set_xlabel("Probe Architecture")
+        savefig_both(fig, plot_dir, f"fig_probe_best_layer_index_distribution_{task}")
+        close_fig(fig)
+
+    # 4b) Best layer index distribution split by probe target task and dataset.
+    for task in task_order:
+        for dataset in DATASET_ORDER:
+            fig, axes = plt.subplots(1, 3, figsize=(14, 4), sharey=True)
+            for j, model in enumerate(MODEL_ORDER):
+                ax = axes[j]
+                sub = probe_best_df[
+                    (probe_best_df["model"] == model)
+                    & (probe_best_df["task"] == task)
+                    & (probe_best_df["dataset"] == dataset)
+                ]
+                if sns is not None:
+                    sns.boxplot(
+                        data=sub,
+                        x="architecture",
+                        y="best_layer",
+                        order=PROBE_ARCH_ORDER,
+                        ax=ax,
+                    )
+                else:
+                    for arch, g in sub.groupby("architecture"):
+                        ax.scatter([arch] * len(g), g["best_layer"], alpha=0.6)
+                ax.set_title(f"{model} | {task}")
+                if j == 0:
+                    ax.set_ylabel("Best Layer Index")
+                else:
+                    ax.set_ylabel("")
+                ax.set_xlabel("Probe Architecture")
+            savefig_both(fig, plot_dir, f"fig_probe_best_layer_index_distribution_{task}__{dataset}")
+            close_fig(fig)
+
+    # 5) Probe vs correction scatter (two panels).
+    fig, axes = plt.subplots(1, 2, figsize=(12, 4.5), sharey=True)
+    x1 = "task_mean_best_acc_output_probe"
+    x2 = "gt_minus_output_best_acc"
+    y = "correction_mean_delta_pp"
+
+    sub = probe_link_df.dropna(subset=[x1, x2, y])
+    if sns is not None:
+        sns.scatterplot(
+            data=sub,
+            x=x1,
+            y=y,
+            hue="model",
+            hue_order=MODEL_ORDER,
+            style="dataset",
+            style_order=DATASET_ORDER,
+            ax=axes[0],
+            alpha=0.85,
+        )
+        sns.scatterplot(
+            data=sub,
+            x=x2,
+            y=y,
+            hue="model",
+            hue_order=MODEL_ORDER,
+            style="dataset",
+            style_order=DATASET_ORDER,
+            ax=axes[1],
+            alpha=0.85,
+        )
+    else:
+        for model, g in sub.groupby("model"):
+            axes[0].scatter(g[x1], g[y], label=model, alpha=0.8)
+            axes[1].scatter(g[x2], g[y], label=model, alpha=0.8)
+        axes[0].legend()
+        axes[1].legend()
+    axes[0].set_title("Output-Probe Best Accuracy vs Gain")
+    axes[0].set_xlabel("Mean Best Accuracy (output_probe)")
+    axes[0].set_ylabel("Mean Correction Delta (pp)")
+    axes[1].set_title("(gt-output) Best Accuracy Gap vs Gain")
+    axes[1].set_xlabel("Mean Best Accuracy Gap")
+    axes[1].set_ylabel("")
+    savefig_both(fig, plot_dir, "fig_probe_vs_correction_scatter")
+    close_fig(fig)
+
+
+def draw_error_detector_probe_plots(det_layer_df: pd.DataFrame, out_dir: Path) -> None:
+    """Draw explicit error-detector probing figures."""
+    if det_layer_df.empty:
+        return
+
+    plot_dir = out_dir / "plots"
+    apply_plot_style()
+    det_layer_df = _order_model_col(det_layer_df)
+
+    # 1) Layerwise F1 by detector (explicit probing figure).
+    fig, axes = plt.subplots(1, 3, figsize=(14, 4), sharey=True)
+    for j, model in enumerate(MODEL_ORDER):
+        ax = axes[j]
+        sub = det_layer_df[det_layer_df["model"] == model]
+        if sub.empty:
+            ax.set_axis_off()
+            continue
+        if sns is not None:
+            sns.lineplot(
+                data=sub,
+                x="layer",
+                y="f1",
+                hue="detector",
+                hue_order=DETECTOR_ORDER,
+                estimator="mean",
+                errorbar=("ci", 95),
+                ax=ax,
+            )
+            if j > 0:
+                leg = ax.get_legend()
+                if leg is not None:
+                    leg.remove()
+        else:
+            for det, g in sub.groupby("detector"):
+                g2 = g.groupby("layer", as_index=False)["f1"].mean()
+                ax.plot(g2["layer"], g2["f1"], label=det)
+            if j > 0:
+                leg = ax.get_legend()
+                if leg is not None:
+                    leg.remove()
+        ax.set_title(model)
+        ax.set_xlabel("Layer")
+        if j == 0:
+            ax.set_ylabel("Error Detector F1")
+        else:
+            ax.set_ylabel("")
+    savefig_both(fig, plot_dir, "fig_error_detector_probe_layerwise_f1")
+    close_fig(fig)
+
+    # 1b) Layerwise F1 by detector split by dataset.
+    for dataset in DATASET_ORDER:
+        fig, axes = plt.subplots(1, 3, figsize=(14, 4), sharey=True)
+        for j, model in enumerate(MODEL_ORDER):
+            ax = axes[j]
+            sub = det_layer_df[(det_layer_df["model"] == model) & (det_layer_df["dataset"] == dataset)]
+            if sub.empty:
+                ax.set_axis_off()
+                continue
+            if sns is not None:
+                sns.lineplot(
+                    data=sub,
+                    x="layer",
+                    y="f1",
+                    hue="detector",
+                    hue_order=DETECTOR_ORDER,
+                    estimator="mean",
+                    errorbar=("ci", 95),
+                    ax=ax,
+                )
+                if j > 0:
+                    leg = ax.get_legend()
+                    if leg is not None:
+                        leg.remove()
+            else:
+                for det, g in sub.groupby("detector"):
+                    g2 = g.groupby("layer", as_index=False)["f1"].mean()
+                    ax.plot(g2["layer"], g2["f1"], label=det)
+                if j > 0:
+                    leg = ax.get_legend()
+                    if leg is not None:
+                        leg.remove()
+            ax.set_title(model)
+            ax.set_xlabel("Layer")
+            if j == 0:
+                ax.set_ylabel("Error Detector F1")
+            else:
+                ax.set_ylabel("")
+        savefig_both(fig, plot_dir, f"fig_error_detector_probe_layerwise_f1__{dataset}")
+        close_fig(fig)
+
+    # 2) Best-layer F1 summary bars per model.
+    best_rows = []
+    for (seed, model, dataset, detector), g in det_layer_df.groupby(
+        ["seed", "model", "dataset", "detector"], dropna=False
+    ):
+        if g.empty:
+            continue
+        top = g.sort_values(["f1", "layer"], ascending=[False, True]).iloc[0]
+        best_rows.append(
+            {
+                "seed": seed,
+                "model": model,
+                "dataset": dataset,
+                "detector": detector,
+                "best_f1": float(top["f1"]),
+                "best_layer": int(top["layer"]),
+            }
+        )
+    best_df = pd.DataFrame(best_rows)
+    if best_df.empty:
+        return
+
+    fig, axes = plt.subplots(1, 3, figsize=(14, 4), sharey=True)
+    for j, model in enumerate(MODEL_ORDER):
+        ax = axes[j]
+        sub = best_df[best_df["model"] == model]
+        if sub.empty:
+            ax.set_axis_off()
+            continue
+        if sns is not None:
+            sns.barplot(
+                data=sub,
+                x="detector",
+                y="best_f1",
+                hue="dataset",
+                order=DETECTOR_ORDER,
+                hue_order=DATASET_ORDER,
+                errorbar=("ci", 95),
+                ax=ax,
+            )
+            if j > 0:
+                leg = ax.get_legend()
+                if leg is not None:
+                    leg.remove()
+        else:
+            m = sub.groupby(["detector", "dataset"])["best_f1"].mean().unstack()
+            m = m.reindex(index=DETECTOR_ORDER, columns=DATASET_ORDER)
+            m.plot(kind="bar", ax=ax)
+            if j > 0:
+                leg = ax.get_legend()
+                if leg is not None:
+                    leg.remove()
+        ax.set_title(model)
+        ax.set_xlabel("Error Detector")
+        if j == 0:
+            ax.set_ylabel("Best-Layer F1")
+        else:
+            ax.set_ylabel("")
+        ax.tick_params(axis="x", rotation=25)
+    savefig_both(fig, plot_dir, "fig_error_detector_probe_best_f1_bars")
+    close_fig(fig)
+
+    # 2b) Best-layer F1 summary bars per model split by dataset.
+    for dataset in DATASET_ORDER:
+        fig, axes = plt.subplots(1, 3, figsize=(14, 4), sharey=True)
+        for j, model in enumerate(MODEL_ORDER):
+            ax = axes[j]
+            sub = best_df[(best_df["model"] == model) & (best_df["dataset"] == dataset)]
+            if sub.empty:
+                ax.set_axis_off()
+                continue
+            if sns is not None:
+                sns.barplot(
+                    data=sub,
+                    x="detector",
+                    y="best_f1",
+                    order=DETECTOR_ORDER,
+                    errorbar=("ci", 95),
+                    ax=ax,
+                )
+            else:
+                means = sub.groupby("detector")["best_f1"].mean().reindex(DETECTOR_ORDER)
+                ax.bar(means.index, means.values)
+            ax.set_title(model)
+            ax.set_xlabel("Error Detector")
+            if j == 0:
+                ax.set_ylabel("Best-Layer F1")
+            else:
+                ax.set_ylabel("")
+            ax.tick_params(axis="x", rotation=25)
+        savefig_both(fig, plot_dir, f"fig_error_detector_probe_best_f1_bars__{dataset}")
+        close_fig(fig)
+
+
+def compute_probe_gt_vs_output_tests(
+    probe_best_df: pd.DataFrame,
+    draws: int,
+    rng: np.random.Generator,
+) -> pd.DataFrame:
+    rows: List[dict] = []
+    for scope_name, sub in [
+        ("overall", probe_best_df),
+        *[(f"model={m}", probe_best_df[probe_best_df["model"] == m]) for m in MODEL_ORDER],
+    ]:
+        for arch in ["all", *PROBE_ARCH_ORDER]:
+            sub_arch = sub if arch == "all" else sub[sub["architecture"] == arch]
+            gt = sub_arch[sub_arch["task"] == "gt_probe"]
+            out = sub_arch[sub_arch["task"] == "output_probe"]
+            pair = gt.merge(
+                out,
+                on=["seed", "model", "dataset", "architecture"],
+                suffixes=("_gt", "_out"),
+                how="inner",
+            )
+            x = pair["best_accuracy_gt"].to_numpy(dtype=float)
+            y = pair["best_accuracy_out"].to_numpy(dtype=float)
+            obs, p_perm = paired_permutation_test(x, y, draws=draws, rng=rng)
+            diff = x - y
+            wins = int(np.sum(diff > 0))
+            losses = int(np.sum(diff < 0))
+            ties = int(np.sum(diff == 0))
+            rows.append(
+                {
+                    "scope": scope_name,
+                    "architecture": arch,
+                    "n": int(len(pair)),
+                    "mean_diff_gt_minus_output": obs,
+                    "perm_p": p_perm,
+                    "wins_gt": wins,
+                    "wins_output": losses,
+                    "ties": ties,
+                    "sign_p": sign_test(wins, losses),
+                }
+            )
+
+    out = pd.DataFrame(rows)
+    out["perm_q_bh"] = benjamini_hochberg(out["perm_p"].tolist())
+    return out
+
+
+def build_stats_with_fdr(
+    run_df: pd.DataFrame,
+    pair_detector_df: pd.DataFrame,
+    pair_model_df: pd.DataFrame,
+    pair_dataset_df: pd.DataFrame,
+    probe_gt_output_df: pd.DataFrame,
+    corr_results: Dict[str, dict],
+) -> dict:
+    stats = {
+        "families": {
+            "detector_pair_delta": pair_detector_df[
+                ["left", "right", "delta_acc_pp_perm_p", "delta_acc_pp_perm_q_bh"]
+            ].to_dict(orient="records")
+            if not pair_detector_df.empty
+            else [],
+            "detector_pair_combined": pair_detector_df[
+                ["left", "right", "combined_effectiveness_pct_perm_p", "combined_effectiveness_pct_perm_q_bh"]
+            ].to_dict(orient="records")
+            if not pair_detector_df.empty
+            else [],
+            "model_pair_delta": pair_model_df[
+                ["left", "right", "delta_acc_pp_perm_p", "delta_acc_pp_perm_q_bh"]
+            ].to_dict(orient="records")
+            if not pair_model_df.empty
+            else [],
+            "dataset_pair_delta": pair_dataset_df[
+                ["left", "right", "delta_acc_pp_perm_p", "delta_acc_pp_perm_q_bh"]
+            ].to_dict(orient="records")
+            if not pair_dataset_df.empty
+            else [],
+            "probe_gt_vs_output": probe_gt_output_df[
+                ["scope", "architecture", "perm_p", "perm_q_bh"]
+            ].to_dict(orient="records")
+            if not probe_gt_output_df.empty
+            else [],
+        },
+        "correlations": corr_results,
+    }
+    return stats
+
+
+def write_outputs(
+    out_dir: Path,
+    run_df: pd.DataFrame,
+    nohup_df: pd.DataFrame,
+    summary_mdd_df: pd.DataFrame,
+    summary_global_df: pd.DataFrame,
+    pair_detector_df: pd.DataFrame,
+    pair_model_df: pd.DataFrame,
+    pair_dataset_df: pd.DataFrame,
+    probe_layer_df: pd.DataFrame,
+    probe_best_df: pd.DataFrame,
+    probe_gt_output_df: pd.DataFrame,
+    probe_link_df: pd.DataFrame,
+    det_layer_df: pd.DataFrame,
+    epoch_df: pd.DataFrame,
+    stats_json: dict,
+) -> None:
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    run_df.to_csv(out_dir / "run_level_metrics.csv", index=False)
+    nohup_df.to_csv(out_dir / "nohup_integrity.csv", index=False)
+    summary_mdd_df.to_csv(out_dir / "summary_by_model_dataset_detector.csv", index=False)
+    summary_global_df.to_csv(out_dir / "global_detector_summary.csv", index=False)
+    pair_detector_df.to_csv(out_dir / "pairwise_detector_tests.csv", index=False)
+    pair_model_df.to_csv(out_dir / "model_pair_tests.csv", index=False)
+    pair_dataset_df.to_csv(out_dir / "dataset_pair_tests.csv", index=False)
+    probe_layer_df.to_csv(out_dir / "probe_layerwise_metrics.csv", index=False)
+    probe_best_df.to_csv(out_dir / "probe_best_layer_summary.csv", index=False)
+    probe_gt_output_df.to_csv(out_dir / "probe_gt_vs_output_tests.csv", index=False)
+    probe_link_df.to_csv(out_dir / "probe_to_correction_links.csv", index=False)
+    det_layer_df.to_csv(out_dir / "detector_layerwise_metrics.csv", index=False)
+    epoch_df.to_csv(out_dir / "epoch_2k_vs_10k_appendix.csv", index=False)
+
+    with (out_dir / "stats_with_fdr.json").open("w") as f:
+        json.dump(stats_json, f, indent=2)
+
+
+def build_quick_summary_json(
+    run_df: pd.DataFrame,
+    nohup_df: pd.DataFrame,
+    probe_layer_df: pd.DataFrame,
+    probe_best_df: pd.DataFrame,
+    corr_results: dict,
+    out_dir: Path,
+) -> None:
+    summary = {
+        "n_correction_runs": int(len(run_df)),
+        "n_nohup_logs": int(len(nohup_df)),
+        "n_probe_layer_rows": int(len(probe_layer_df)),
+        "n_probe_best_rows": int(len(probe_best_df)),
+        "all_logs_finished": int(nohup_df["all_tasks_finished"].sum()) if not nohup_df.empty else 0,
+        "all_logs_total": int(len(nohup_df)),
+        "overall_delta_acc_pp_mean": float(run_df["delta_acc_pp"].mean()) if not run_df.empty else np.nan,
+        "overall_delta_acc_pp_sd": float(run_df["delta_acc_pp"].std(ddof=1)) if len(run_df) > 1 else np.nan,
+        "corr_f1_delta": corr_results.get("detector_f1_vs_delta", {}),
+        "corr_probe_output_vs_delta": corr_results.get("probe_output_bestacc_vs_delta", {}),
+        "corr_probe_gap_vs_delta": corr_results.get("probe_gap_vs_delta", {}),
+    }
+    with (out_dir / "summary_snapshot.json").open("w") as f:
+        json.dump(summary, f, indent=2)
+
+
+def main() -> None:
+    args = parse_args()
+    rng = np.random.default_rng(args.seed)
+
+    out_dir = Path(args.out_dir)
+
+    run_df = parse_correction_runs(args.seed_results_glob)
+    if run_df.empty:
+        raise RuntimeError("No correction result files parsed. Check --seed_results_glob.")
+
+    nohup_df = parse_nohup_logs(args.nohup_glob)
+    if nohup_df.empty:
+        raise RuntimeError("No nohup logs parsed. Check --nohup_glob.")
+
+    run_df = attach_detector_f1(run_df, nohup_df)
+
+    probe_layer_df, probe_best_df = parse_probe_metadata(args.seed_results_glob)
+    if probe_layer_df.empty or probe_best_df.empty:
+        raise RuntimeError("Probe metadata parsing failed. No probe files detected.")
+
+    det_layer_df = parse_detector_layer_metadata(args.seed_results_glob)
+
+    # Summaries.
+    summary_mdd_df = summarize_with_ci(
+        run_df,
+        group_cols=["model", "dataset", "detector"],
+        metric_cols=[
+            "tp_correction_rate_pct",
+            "fp_preservation_rate_pct",
+            "combined_effectiveness_pct",
+            "delta_acc_pp",
+            "net_gain",
+        ],
+        n_boot=args.bootstrap_samples,
+        rng=rng,
+    )
+
+    summary_global_df = summarize_with_ci(
+        run_df,
+        group_cols=["detector"],
+        metric_cols=[
+            "tp_correction_rate_pct",
+            "fp_preservation_rate_pct",
+            "combined_effectiveness_pct",
+            "delta_acc_pp",
+            "net_gain",
+        ],
+        n_boot=args.bootstrap_samples,
+        rng=rng,
+    )
+
+    # Pairwise tests.
+    pair_detector_df = run_pairwise_tests(
+        run_df,
+        category_col="detector",
+        unit_cols=["seed", "model", "dataset"],
+        metric_cols=["delta_acc_pp", "combined_effectiveness_pct"],
+        draws=args.perm_samples,
+        rng=rng,
+        family_name="detector_pair",
+    )
+
+    pair_model_df = run_pairwise_tests(
+        run_df,
+        category_col="model",
+        unit_cols=["seed", "dataset", "detector"],
+        metric_cols=["delta_acc_pp", "combined_effectiveness_pct"],
+        draws=args.perm_samples,
+        rng=rng,
+        family_name="model_pair",
+    )
+
+    pair_dataset_df = run_pairwise_tests(
+        run_df,
+        category_col="dataset",
+        unit_cols=["seed", "model", "detector"],
+        metric_cols=["delta_acc_pp", "combined_effectiveness_pct"],
+        draws=args.perm_samples,
+        rng=rng,
+        family_name="dataset_pair",
+    )
+
+    probe_gt_output_df = compute_probe_gt_vs_output_tests(
+        probe_best_df,
+        draws=args.perm_samples,
+        rng=rng,
+    )
+
+    probe_link_df = build_probe_to_correction_links(run_df, probe_best_df)
+
+    # Correlations.
+    corr_f1 = spearman_with_permutation(
+        run_df["detector_best_f1"].to_numpy(dtype=float),
+        run_df["delta_acc_pp"].to_numpy(dtype=float),
+        draws=args.perm_samples,
+        rng=rng,
+    )
+    corr_probe_output = spearman_with_permutation(
+        probe_link_df.get("task_mean_best_acc_output_probe", pd.Series(dtype=float)).to_numpy(dtype=float),
+        probe_link_df.get("correction_mean_delta_pp", pd.Series(dtype=float)).to_numpy(dtype=float),
+        draws=args.perm_samples,
+        rng=rng,
+    )
+    corr_probe_gap = spearman_with_permutation(
+        probe_link_df.get("gt_minus_output_best_acc", pd.Series(dtype=float)).to_numpy(dtype=float),
+        probe_link_df.get("correction_mean_delta_pp", pd.Series(dtype=float)).to_numpy(dtype=float),
+        draws=args.perm_samples,
+        rng=rng,
+    )
+
+    corr_results = {
+        "detector_f1_vs_delta": {
+            "rho": corr_f1[0],
+            "perm_p": corr_f1[1],
+            "n": corr_f1[2],
+        },
+        "probe_output_bestacc_vs_delta": {
+            "rho": corr_probe_output[0],
+            "perm_p": corr_probe_output[1],
+            "n": corr_probe_output[2],
+        },
+        "probe_gap_vs_delta": {
+            "rho": corr_probe_gap[0],
+            "perm_p": corr_probe_gap[1],
+            "n": corr_probe_gap[2],
+        },
+    }
+
+    epoch_df = parse_epoch_comparison(args.epoch2k_dir, args.epoch10k_dir)
+
+    stats_json = build_stats_with_fdr(
+        run_df=run_df,
+        pair_detector_df=pair_detector_df,
+        pair_model_df=pair_model_df,
+        pair_dataset_df=pair_dataset_df,
+        probe_gt_output_df=probe_gt_output_df,
+        corr_results=corr_results,
+    )
+
+    write_outputs(
+        out_dir=out_dir,
+        run_df=run_df,
+        nohup_df=nohup_df,
+        summary_mdd_df=summary_mdd_df,
+        summary_global_df=summary_global_df,
+        pair_detector_df=pair_detector_df,
+        pair_model_df=pair_model_df,
+        pair_dataset_df=pair_dataset_df,
+        probe_layer_df=probe_layer_df,
+        probe_best_df=probe_best_df,
+        probe_gt_output_df=probe_gt_output_df,
+        probe_link_df=probe_link_df,
+        det_layer_df=det_layer_df,
+        epoch_df=epoch_df,
+        stats_json=stats_json,
+    )
+
+    draw_detector_plots(
+        run_df=run_df,
+        summary_global_df=summary_global_df,
+        summary_mdd_df=summary_mdd_df,
+        out_dir=out_dir,
+    )
+    draw_probe_plots(
+        probe_layer_df=probe_layer_df,
+        probe_best_df=probe_best_df,
+        probe_link_df=probe_link_df,
+        out_dir=out_dir,
+    )
+    draw_error_detector_probe_plots(det_layer_df, out_dir=out_dir)
+
+    build_quick_summary_json(
+        run_df=run_df,
+        nohup_df=nohup_df,
+        probe_layer_df=probe_layer_df,
+        probe_best_df=probe_best_df,
+        corr_results=corr_results,
+        out_dir=out_dir,
+    )
+
+    # Validation checks requested in plan.
+    assert len(run_df) == 108, f"Expected 108 correction rows, got {len(run_df)}"
+    assert len(nohup_df) == 27, f"Expected 27 nohup logs, got {len(nohup_df)}"
+    assert len(probe_best_df) == 216, f"Expected 216 probe summary rows, got {len(probe_best_df)}"
+    assert int(nohup_df["all_tasks_finished"].sum()) == 27, "Not all nohup logs finished"
+    assert set(run_df["total"].unique().tolist()) == {234}, "Unexpected total count values"
+    for col in [
+        "best_f1_mlp",
+        "best_f1_logistic_seperately",
+        "best_f1_circular_jointly",
+        "best_f1_circular_seperately",
+    ]:
+        assert nohup_df[col].notna().all(), f"Missing best-F1 values in {col}"
+
+    print("Analysis build complete.")
+    print(f"Output directory: {out_dir}")
+    print("Generated key files:")
+    for f in [
+        "run_level_metrics.csv",
+        "nohup_integrity.csv",
+        "summary_by_model_dataset_detector.csv",
+        "global_detector_summary.csv",
+        "pairwise_detector_tests.csv",
+        "probe_layerwise_metrics.csv",
+        "probe_best_layer_summary.csv",
+        "probe_gt_vs_output_tests.csv",
+        "probe_to_correction_links.csv",
+        "stats_with_fdr.json",
+        "epoch_2k_vs_10k_appendix.csv",
+    ]:
+        print(f" - {out_dir / f}")
+
+
+if __name__ == "__main__":
+    main()

@@ -7,6 +7,7 @@ import numpy as np
 from tqdm import tqdm
 from sklearn.model_selection import train_test_split
 from utils import seed_everything
+from counting_vlm_backend import normalize_model_tag
 from model import (
     RidgeRegression, train_ridge_probe, test_probe_ridge, 
     train_mlp_probe, test_probe_mlp, 
@@ -18,6 +19,17 @@ from model import (
     train_circular_error_detector_jointly, test_circular_error_detector_jointly
 )
 from copy import deepcopy
+
+
+def unique_in_order(values):
+    seen = set()
+    out = []
+    for value in values:
+        if value in seen:
+            continue
+        seen.add(value)
+        out.append(value)
+    return out
 
 def parse_response(response):
     # Handle non-string inputs
@@ -83,8 +95,8 @@ def prepare_error_data_for_layer(id_to_hidden, layer_idx, metadata, device="cuda
             is_correct = 1 if model_pred == true_count else 0
             
             X.append(layer_data)
-            # Clamp model prediction to be within [0, 9] for 10-class classification
-            clamped_pred = clamp(model_pred, 0, 9)
+            # Clamp model prediction to be within [1, 9] for 1-9 class classification
+            clamped_pred = clamp(model_pred, 1, 9)
             Y_model.append(clamped_pred)
             Y_true.append(true_count)
             Y_binary.append(is_correct)
@@ -99,12 +111,29 @@ def prepare_error_data_for_layer(id_to_hidden, layer_idx, metadata, device="cuda
 def clamp(n, minn, maxn):
     return max(min(n, maxn), minn)
 
+def clone_probe_to_cpu(probe):
+    """Deep-copy a probe and place the copy on CPU to reduce GPU memory pressure."""
+    if isinstance(probe, tuple):
+        return tuple(deepcopy(p).cpu() for p in probe)
+    if isinstance(probe, list):
+        return [deepcopy(p).cpu() for p in probe]
+    return deepcopy(probe).cpu()
+
+def move_probe_to_device(probe, device):
+    """Move a probe (or tuple/list of probes) to target device."""
+    if isinstance(probe, tuple):
+        return tuple(p.to(device) for p in probe)
+    if isinstance(probe, list):
+        return [p.to(device) for p in probe]
+    return probe.to(device)
+
 def evaluate_detector_detailed(model, id_to_hidden, layer_idx, metadata, detector_type, device="cuda"):
     """
     Generate detailed per-sample results for the best detector.
     """
     print(f"Generating detailed results for {detector_type} at layer {layer_idx}...")
     X, Y_model, Y_true, Y_binary = prepare_error_data_for_layer(id_to_hidden, layer_idx, metadata, device)
+    model = move_probe_to_device(model, device)
     
     # Ensure model is in eval mode
     if isinstance(model, (list, tuple)):
@@ -233,6 +262,7 @@ def main():
     parser.add_argument("--seed", type=int, default=42, help="Random seed")
     parser.add_argument("--data_dir", type=str, default="data/counting", help="Directory containing metadata")
     parser.add_argument("--activation_dir", type=str, default="generate_response_and_activation", help="Directory containing activations")
+    parser.add_argument("--output_dir", type=str, default="probing_results", help="Directory to save trained probes and reports")
     args = parser.parse_args()
 
     # Set Global Seed
@@ -240,38 +270,67 @@ def main():
     device = "cuda" if torch.cuda.is_available() else "cpu"
 
     # Configuration & Naming
-    #data_name = os.path.basename(os.path.normpath(args.data_dir))
-    data_name = args.data_dir.split("/")[-1]
-    activation_filename = f"{args.model_name}_{data_name}_hidden_states.pt"
-    activation_path = os.path.join(args.activation_dir, activation_filename)
+    data_name = os.path.basename(os.path.normpath(args.data_dir))
+    model_name_candidates = unique_in_order(
+        [args.model_name, normalize_model_tag(args.model_name)]
+    )
+    checked_activation_paths = []
+    activation_path = None
+    model_tag = None
+    for candidate in model_name_candidates:
+        candidate_path = os.path.join(
+            args.activation_dir, f"{candidate}_{data_name}_hidden_states.pt"
+        )
+        checked_activation_paths.append(candidate_path)
+        if os.path.exists(candidate_path):
+            activation_path = candidate_path
+            model_tag = candidate
+            break
     
     # Base output folder
-    base_folder = "probing_results"
+    base_folder = args.output_dir
     os.makedirs(base_folder, exist_ok=True)
     
-    if not os.path.exists(activation_path):
-        print(f"Activation file {activation_path} not found.")
+    if activation_path is None:
+        print("Activation file not found. Checked paths:")
+        for path in checked_activation_paths:
+            print(f"  - {path}")
         return
     
+    print(f"Using model tag '{model_tag}' for file resolution.")
     print(f"Loading activations from {activation_path}...")
     id_to_hidden = torch.load(activation_path)
     
     # Try to load metadata with responses
-    response_filename = f"{args.model_name}_{data_name}_responses.json"
-    metadata_path = os.path.join(args.activation_dir, response_filename)
+    metadata_path = None
+    checked_response_paths = []
+    for candidate in unique_in_order([model_tag] + model_name_candidates):
+        candidate_path = os.path.join(
+            args.activation_dir, f"{candidate}_{data_name}_responses.json"
+        )
+        checked_response_paths.append(candidate_path)
+        if os.path.exists(candidate_path):
+            metadata_path = candidate_path
+            break
     
-    if os.path.exists(metadata_path):
+    if metadata_path is not None:
         print(f"Loading metadata WITH RESPONSES from {metadata_path}...")
         with open(metadata_path, 'r') as f:
             metadata = json.load(f)
     else:
-        print(f"Warning: Response file {metadata_path} not found. Loading original metadata.")
+        print("Warning: Response file not found. Checked paths:")
+        for path in checked_response_paths:
+            print(f"  - {path}")
+        print("Loading original metadata.")
         metadata_path = os.path.join(args.data_dir, "metadata.jsonl")
         with open(metadata_path, 'r') as f:
             metadata = [json.loads(line) for line in f]
 
     # Filter metadata to those with activations
     valid_metadata = [item for item in metadata if item['id'] in id_to_hidden]
+    if not valid_metadata:
+        print("[ERROR] No metadata items matched available activations. Aborting.")
+        return
     
     # Balancing Logic
     print("Balancing dataset...")
@@ -296,15 +355,29 @@ def main():
         for c in valid_counts:
             selected = rng.choice(meta_by_count[c], min_samples, replace=False)
             balanced_metadata.extend(selected)
+
+    if len(balanced_metadata) < 2:
+        print("[ERROR] Not enough balanced samples to create train/test split.")
+        return
             
-    # Split Train/Test (Metadata first)
-    train_meta, test_meta = train_test_split(balanced_metadata, test_size=0.2, random_state=args.seed)
+    # Split Train/Test (Metadata first), stratified by count when feasible.
+    stratify_labels = [item['count'] for item in balanced_metadata]
+    try:
+        train_meta, test_meta = train_test_split(
+            balanced_metadata,
+            test_size=0.2,
+            random_state=args.seed,
+            stratify=stratify_labels,
+        )
+    except ValueError as e:
+        print(f"[WARN] Stratified split failed ({e}). Falling back to non-stratified split.")
+        train_meta, test_meta = train_test_split(balanced_metadata, test_size=0.2, random_state=args.seed)
     
     print(f"Train size: {len(train_meta)}, Test size: {len(test_meta)}")
     # Save Metadata splits for reproducibility/analysis
-    with open(os.path.join(base_folder, f"training_samples_{data_name}_{args.model_name}.json"), "w") as f:
+    with open(os.path.join(base_folder, f"training_samples_{data_name}_{model_tag}.json"), "w") as f:
         json.dump(train_meta, f, indent=2)
-    with open(os.path.join(base_folder, f"testing_samples_{data_name}_{args.model_name}.json"), "w") as f:
+    with open(os.path.join(base_folder, f"testing_samples_{data_name}_{model_tag}.json"), "w") as f:
         json.dump(test_meta, f, indent=2)
     print(f"Saved training/testing metadata (JSON) to {base_folder}")
     
@@ -380,16 +453,16 @@ def main():
             
             # Setup Training Functions with Hyperparameters
             if arch == "linear":
-                train_fn = lambda X, Y: train_ridge_probe(X, Y, lambda_=0.1, epochs=5000, lr=0.01)
+                train_fn = lambda X, Y: train_ridge_probe(X, Y, lambda_=0.1, epochs=2000, lr=0.01)
                 test_fn = test_probe_ridge
             elif arch == "mlp":
-                train_fn = lambda X, Y: train_mlp_probe(X, Y.long(), epochs=5000, lr=0.001)
+                train_fn = lambda X, Y: train_mlp_probe(X, Y.long(), epochs=2000, lr=0.001)
                 test_fn = lambda X, Y, m: test_probe_mlp(X, Y.long(), m)
             elif arch == "logistic":
-                train_fn = lambda X, Y: train_logistic_probe(X, Y.long(), epochs=5000, lr=0.001)
+                train_fn = lambda X, Y: train_logistic_probe(X, Y.long(), epochs=2000, lr=0.001)
                 test_fn = lambda X, Y, m: test_probe_logistic(X, Y.long(), m)
             elif arch == "circular":
-                train_fn = lambda X, Y: train_circular_probe(X, Y, epochs=5000, lr=0.001)
+                train_fn = lambda X, Y: train_circular_probe(X, Y, epochs=2000, lr=0.001)
                 test_fn = test_probe_circular
             
             best_acc = 0.0
@@ -407,7 +480,7 @@ def main():
                 probe_model = train_fn(X_train, Y_train)
                 acc = test_fn(X_test, Y_test, probe_model)
                 
-                accuracy_results[arch][task_name].append((acc, probe_model))
+                accuracy_results[arch][task_name].append(float(acc))
                 print("Accuracy for layer", layer_idx, "is", acc)
                 
                 # Record Metadata
@@ -422,12 +495,16 @@ def main():
                 # Check Best for this specific task
                 if acc > results_by_task[task_name]["best"]['score']:
                     results_by_task[task_name]["best"]['score'] = acc
-                    results_by_task[task_name]["best"]['model'] = deepcopy(probe_model)
-                    results_by_task[task_name]["best"]['filename'] = f"{arch}_{data_name}_{args.model_name}_{task_name}_best_layer_{layer_idx}.pt"
+                    results_by_task[task_name]["best"]['model'] = clone_probe_to_cpu(probe_model)
+                    results_by_task[task_name]["best"]['filename'] = f"{arch}_{data_name}_{model_tag}_{task_name}_best_layer_{layer_idx}.pt"
                     results_by_task[task_name]["best"]['architecture'] = arch
                     results_by_task[task_name]["best"]['layer_idx'] = layer_idx
+
+                del X_train, Y_train, X_test, Y_test, probe_model
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
             
-            print(f"Best Accuracy for {arch} on {task_name}: {max([x[0] for x in accuracy_results[arch][task_name]]):.4f}")
+            print(f"Best Accuracy for {arch} on {task_name}: {max(accuracy_results[arch][task_name]):.4f}")
 
 
     # 2. Train Error Detectors
@@ -452,19 +529,19 @@ def main():
             X_test, Y_pred_test, Y_true_test, Y_binary_test = prepare_error_data_for_layer(id_to_hidden, layer_idx, test_meta, device)
             
             if det_type == "mlp":
-                 model = train_mlp_error_detector(X_train, Y_binary_train.long(), epochs=5000, lr=0.001)
+                 model = train_mlp_error_detector(X_train, Y_binary_train.long(), epochs=2000, lr=0.001)
                  acc, prec, rec, f1 = test_mlp_error_detector(X_test, Y_binary_test.long(), model)
             elif det_type == "circular_jointly":
-                 model = train_circular_error_detector_jointly(X_train, Y_binary_train, epochs=5000, lr=0.001)
+                 model = train_circular_error_detector_jointly(X_train, Y_binary_train, epochs=2000, lr=0.001)
                  acc, prec, rec, f1 = test_circular_error_detector_jointly(X_test, Y_binary_test, model)
             elif det_type == "logistic_seperately":
-                 model = train_logistic_error_detector_seperately(X_train, Y_pred_train.long(), Y_true_train.long(), epochs=5000, lr=0.001)
+                 model = train_logistic_error_detector_seperately(X_train, Y_pred_train.long(), Y_true_train.long(), epochs=2000, lr=0.001)
                  acc, prec, rec, f1 = test_logistic_error_detector_seperately(X_test, Y_pred_test.long(), Y_true_test.long(), model)
             elif det_type == "circular_seperately":
-                 model = train_circular_error_detector_seperately(X_train, Y_pred_train, Y_true_train, epochs=5000, lr=0.001)
+                 model = train_circular_error_detector_seperately(X_train, Y_pred_train, Y_true_train, epochs=2000, lr=0.001)
                  acc, prec, rec, f1 = test_circular_error_detector_seperately(X_test, Y_pred_test, Y_true_test, model)
 
-            error_results[det_type].append((acc, prec, rec, f1, model))
+            error_results[det_type].append(float(f1))
             
             # Record Metadata
             # Record Metadata
@@ -485,12 +562,17 @@ def main():
                 best_per_type[det_type] = {'score': -1.0, 'model': None, 'filename': None, 'architecture': None}
             if f1 > best_per_type[det_type]['score']:
                 best_per_type[det_type]['score'] = f1
-                best_per_type[det_type]['model'] = deepcopy(model)
-                best_per_type[det_type]['filename'] = f"error_detector_{det_type}_{data_name}_{args.model_name}_best_layer_{layer_idx}.pt"
+                best_per_type[det_type]['model'] = clone_probe_to_cpu(model)
+                best_per_type[det_type]['filename'] = f"error_detector_{det_type}_{data_name}_{model_tag}_best_layer_{layer_idx}.pt"
                 best_per_type[det_type]['architecture'] = det_type
                 best_per_type[det_type]['layer_idx'] = layer_idx
 
-        print(f"Best F1 for {det_type}: {max([x[3] for x in error_results[det_type]]):.4f}")
+            del X_train, Y_pred_train, Y_true_train, Y_binary_train
+            del X_test, Y_pred_test, Y_true_test, Y_binary_test, model
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+
+        print(f"Best F1 for {det_type}: {max(error_results[det_type]):.4f}")
 
     print("\nTraining Complete.")
     
@@ -506,7 +588,7 @@ def main():
         # 1. Save metadata
         # Extract architecture from metadata if available
         arch_name = data["meta"][0]["architecture"] if data["meta"] else "unknown"
-        metadata_filename = f"test_{arch_name}_metadata_{task_key}_{data_name}_{args.model_name}.json"
+        metadata_filename = f"test_{arch_name}_metadata_{task_key}_{data_name}_{model_tag}.json"
         metadata_path = os.path.join(base_folder, metadata_filename)
         with open(metadata_path, 'w') as f:
             json.dump(data["meta"], f, indent=2)
@@ -546,7 +628,7 @@ def main():
         )
         
         # Save to JSON
-        detailed_filename = f"error_detector_detailed_results_{best_err['architecture']}_{data_name}_{args.model_name}.json"
+        detailed_filename = f"error_detector_detailed_results_{best_err['architecture']}_{data_name}_{model_tag}.json"
         detailed_path = os.path.join(base_folder, detailed_filename)
         with open(detailed_path, 'w') as f:
             json.dump(detailed_results, f, indent=2)

@@ -1,256 +1,185 @@
-import torch
-import os
-import json
-import sys
-import random
 import argparse
-import numpy as np
-from tqdm import tqdm
-from transformers import AutoProcessor, AutoModelForCausalLM
-from PIL import Image
+import json
+import os
+import random
 
-# Try importing Qwen3VL, Qwen2.5VL, Qwen2VL, and AutoModel
+import numpy as np
+import torch
+from tqdm import tqdm
+from transformers import AutoModelForCausalLM, AutoProcessor
+
+from counting_vlm_backend import (
+    MODEL_FAMILY_INTERNVL,
+    MODEL_FAMILY_QWEN,
+    detect_model_family,
+    get_model_device,
+    load_internvl_model_and_tokenizer,
+    normalize_model_tag,
+    resolve_counting_image_path,
+    run_internvl_chat_with_all_activations,
+)
+
 try:
     from transformers import Qwen3VLForConditionalGeneration
+
     HAS_QWEN3 = True
 except ImportError:
+    Qwen3VLForConditionalGeneration = None
     HAS_QWEN3 = False
 
 try:
     from transformers import Qwen2_5_VLForConditionalGeneration
+
     HAS_QWEN2_5 = True
 except ImportError:
+    Qwen2_5_VLForConditionalGeneration = None
     HAS_QWEN2_5 = False
 
 try:
     from transformers import Qwen2VLForConditionalGeneration
+
     HAS_QWEN2 = True
 except ImportError:
+    Qwen2VLForConditionalGeneration = None
     HAS_QWEN2 = False
 
 try:
     from qwen_vl_utils import process_vision_info
+
     HAS_QWEN_UTILS = True
 except ImportError:
+    process_vision_info = None
     HAS_QWEN_UTILS = False
 
-# Helper from Qwen-VL docs (fallback if qwen_vl_utils is missing or for specific needs)
+SYSTEM_PROMPT = "You are a helpful assistant. Output only the final count in the format {count}."
+USER_PROMPT = "How many object(s) are in this image? Answer:"
+INTERNVL_QUERY = (
+    "<image>\n"
+    "How many object(s) are in this image? "
+    "Output only the final count in the format {count}."
+)
+
+
 def process_vision_info_fallback(messages):
-    prompts = []
     images = []
     videos = []
     for message in messages:
-        role = message["role"]
-        content = message["content"]
-        if role != "user":
+        if message.get("role") != "user":
             continue
-            
-        if isinstance(content, list):
-            for item in content:
-                if item["type"] == "image":
-                    images.append(item["image"])
-                elif item["type"] == "video":
-                    videos.append(item["video"])
+        content = message.get("content", [])
+        if not isinstance(content, list):
+            continue
+        for item in content:
+            if item.get("type") == "image":
+                images.append(item.get("image"))
+            elif item.get("type") == "video":
+                videos.append(item.get("video"))
     return images, videos
+
 
 def seed_everything(seed):
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
-    torch.cuda.manual_seed_all(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
     torch.backends.cudnn.deterministic = True
     torch.backends.cudnn.benchmark = False
 
-def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--model_id", type=str, default="Qwen/Qwen3-VL-2B-Instruct", help="HuggingFace model ID")
-    parser.add_argument("--data_dir", type=str, default="data/sing_col_sing_shape", help="Path to data directory")
-    parser.add_argument("--batch_size", type=int, default=8, help="Batch size")
-    parser.add_argument("--seed", type=int, default=42, help="Random seed")
-    args = parser.parse_args()
 
-    seed_everything(args.seed)
-    
-    MODEL_ID = args.model_id
-    data_dir = args.data_dir
-    BATCH_SIZE = args.batch_size
+def select_qwen_model_class(model_id):
+    is_qwen3 = "Qwen3" in model_id
+    is_qwen2_5 = "Qwen2.5" in model_id
+    is_qwen2 = "Qwen2" in model_id and not is_qwen2_5
 
-    # Load metadata
-    metadata_path = os.path.join(data_dir, "metadata.jsonl")
-    
-    if not os.path.exists(metadata_path):
-        print(f"Error: {metadata_path} not found.")
-        return
-
-    with open(metadata_path, 'r') as f:
-        metadata = [json.loads(line) for line in f]
-
-    print(f"Loaded {len(metadata)} samples.")
-
-    # Determine Model Class and Type
-    is_qwen3 = "Qwen3" in MODEL_ID
-    is_qwen2_5 = "Qwen2.5" in MODEL_ID
-    is_qwen2 = "Qwen2" in MODEL_ID and not is_qwen2_5
-    
-    ModelClass = AutoModelForCausalLM # Default fallback
-    
     if is_qwen3:
         if HAS_QWEN3:
-            ModelClass = Qwen3VLForConditionalGeneration
-            print(f"Detected Qwen3 model, using Qwen3VLForConditionalGeneration")
-        else:
-            print(f"Detected Qwen3 model but Qwen3VLForConditionalGeneration not found, using AutoModelForCausalLM")
-    elif is_qwen2_5:
+            print("Detected Qwen3 model, using Qwen3VLForConditionalGeneration")
+            return Qwen3VLForConditionalGeneration
+        print(
+            "Detected Qwen3 model but Qwen3VLForConditionalGeneration is unavailable, "
+            "falling back to AutoModelForCausalLM"
+        )
+        return AutoModelForCausalLM
+
+    if is_qwen2_5:
         if HAS_QWEN2_5:
-            ModelClass = Qwen2_5_VLForConditionalGeneration
-            print(f"Detected Qwen2.5 model, using Qwen2_5_VLForConditionalGeneration")
-        else:
-             print(f"Detected Qwen2.5 model but Qwen2_5_VLForConditionalGeneration not found, using AutoModelForCausalLM")
-    elif is_qwen2:
+            print("Detected Qwen2.5 model, using Qwen2_5_VLForConditionalGeneration")
+            return Qwen2_5_VLForConditionalGeneration
+        print(
+            "Detected Qwen2.5 model but Qwen2_5_VLForConditionalGeneration is unavailable, "
+            "falling back to AutoModelForCausalLM"
+        )
+        return AutoModelForCausalLM
+
+    if is_qwen2:
         if HAS_QWEN2:
-            ModelClass = Qwen2VLForConditionalGeneration
-            print(f"Detected Qwen2 model, using Qwen2VLForConditionalGeneration")
-        else:
-             print(f"Detected Qwen2 model but Qwen2VLForConditionalGeneration not found, using AutoModelForCausalLM")
-    else:
-        print(f"Model type not explicitly detected from ID, using AutoModelForCausalLM")
+            print("Detected Qwen2 model, using Qwen2VLForConditionalGeneration")
+            return Qwen2VLForConditionalGeneration
+        print(
+            "Detected Qwen2 model but Qwen2VLForConditionalGeneration is unavailable, "
+            "falling back to AutoModelForCausalLM"
+        )
+        return AutoModelForCausalLM
 
-    # Load Model and Processor
-    print(f"Loading model: {MODEL_ID}")
-    try:
-        model = ModelClass.from_pretrained(
-            MODEL_ID, 
-            dtype="auto", 
-            trust_remote_code=True,
-            low_cpu_mem_usage=True
-        ).to("cuda")
-        processor = AutoProcessor.from_pretrained(MODEL_ID, trust_remote_code=True)
-    except Exception as e:
-        print(f"Failed to load model: {e}")
-        return
+    print("Detected generic Qwen model id, using AutoModelForCausalLM")
+    return AutoModelForCausalLM
 
+
+def build_qwen_messages(image_path):
+    return [
+        {
+            "role": "system",
+            "content": [{"type": "text", "text": SYSTEM_PROMPT}],
+        },
+        {
+            "role": "user",
+            "content": [
+                {"type": "image", "image": image_path},
+                {"type": "text", "text": USER_PROMPT},
+            ],
+        },
+    ]
+
+
+def load_qwen_model_and_processor(model_id):
+    model_class = select_qwen_model_class(model_id)
+    has_cuda = torch.cuda.is_available()
+    model = model_class.from_pretrained(
+        model_id,
+        dtype="auto",
+        trust_remote_code=True,
+        low_cpu_mem_usage=True,
+        device_map="auto" if has_cuda else None,
+    )
+    processor = AutoProcessor.from_pretrained(model_id, trust_remote_code=True)
+    return model, processor
+
+
+def collect_qwen_activations(model, processor, metadata, data_dir, batch_size):
     id_to_hidden = {}
-    all_generated_ids = []
-    
-    # Process in batches
-    print(f"Processing in batches of {BATCH_SIZE}...")
-    for i in tqdm(range(0, len(metadata), BATCH_SIZE)):
-        batch_items = metadata[i : i + BATCH_SIZE]
-        
-        # Prepare batch inputs
-        batch_texts = []
-        batch_images = [] # Flat list of all images
-        batch_videos = []
-        
-        # We need to construct inputs for the whole batch
-        # Qwen2VL/2.5VL processor expects 'text' as list of strings and 'images' as list of all images
-        
-        for item in batch_items:
-            image_path = item['image_path']
-            if not os.path.exists(image_path):
-                 # Try resolving relative info (same logic as before)
-                 if image_path.startswith("arithmetic-error-probing/"):
-                        alt_path = image_path.replace("arithmetic-error-probing/", "", 1)
-                        if os.path.exists(alt_path):
-                            image_path = alt_path
-                 if not os.path.exists(image_path):
-                    alt_path = os.path.join("..", image_path)
-                    if os.path.exists(alt_path):
-                        image_path = alt_path
-            
-            image_path = os.path.abspath(image_path)
-            #shape = item['shape']
-            
-            # Construct prompt
-            messages = [
-                {
-                    "role": "system",
-                    "content": [{"type": "text", "text": "You are a helpful assistant. Output only the final count in the format {count}."}]
-                },
-                {
-                    "role": "user",
-                    "content": [
-                        {
-                            "type": "image",
-                            "image": image_path,
-                        },
-                        {"type": "text", "text": f"How many object(s) are in this image? Answer:"},
-                    ],
-                }
-            ]
-            
-            if is_qwen3:
-                 # For Qwen3, we might need to handle batching differently if apply_chat_template doesn't return list
-                 # HuggingFace usually supports list of list of dicts for apply_chat_template
-                 # We will accumulate messages and process later if Qwen3 supports it efficiently
-                 # But standard Processor often tokenizes immediately with return_tensors="pt"
-                 # To batch, we should pass the list of messages to apply_chat_template
-                 pass 
-            else:
-                # Prepare text and images
-                text = processor.apply_chat_template(
-                    messages, tokenize=False, add_generation_prompt=True
-                )
-                batch_texts.append(text)
-                
-                if HAS_QWEN_UTILS:
-                    image_inputs, video_inputs = process_vision_info(messages)
-                else:
-                    image_inputs, video_inputs = process_vision_info_fallback(messages)
-                
-                if image_inputs:
-                    batch_images.extend(image_inputs)
-                if video_inputs:
-                    batch_videos.extend(video_inputs)
+    model_device = get_model_device(model)
+    is_qwen3 = "Qwen3" in str(model.__class__.__name__)
 
-        # Tokenize / Process Batch
-        inputs = None
-        
+    print(f"Processing Qwen samples in batches of {batch_size}...")
+    for i in tqdm(range(0, len(metadata), batch_size)):
+        batch_items = metadata[i : i + batch_size]
+
+        valid_items = []
+        batch_messages = []
+        for item in batch_items:
+            image_path = resolve_counting_image_path(item, data_dir)
+            if image_path is None:
+                print(f"[WARN] Could not resolve image path for sample {item.get('id')}. Skipping.")
+                continue
+            messages = build_qwen_messages(image_path)
+            valid_items.append(item)
+            batch_messages.append(messages)
+
+        if not valid_items:
+            continue
+
         try:
-            if is_qwen3:
-                 # Qwen3: pass list of messages (list of list of dicts)
-                 batch_messages = []
-                 for item in batch_items:
-                     # Re-construct messages as above (code duplicated for clarity/scope, ideally refactor)
-                     # Simplified: verify image path again? No, we just need the object. 
-                     # Let's clean up logic: Build batch_messages FIRST.
-                     pass 
-            
-            # Refactored Approach: Build batch_messages first
-            batch_messages = []
-            for item in batch_items:
-                image_path = item['image_path']
-                # Resolution logic (simplified from above loop)
-                # Try finding image in the data directory first
-                local_image_path = os.path.join(args.data_dir, "images", item['id'])
-                if os.path.exists(local_image_path):
-                    image_path = local_image_path
-                else:
-                    # Fallback resolution logic
-                    if not os.path.exists(image_path):
-                         if image_path.startswith("arithmetic-error-probing/"):
-                                alt_path = image_path.replace("arithmetic-error-probing/", "", 1)
-                                if os.path.exists(alt_path): image_path = alt_path
-                         if not os.path.exists(image_path):
-                            alt_path = os.path.join("..", image_path)
-                            if os.path.exists(alt_path): image_path = alt_path
-                image_path = os.path.abspath(image_path)
-                
-                messages = [
-                    {
-                        "role": "system",
-                        "content": [{"type": "text", "text": "You are a helpful assistant. Output only the final count in the format {count}."}]
-                    },
-                    {
-                        "role": "user",
-                        "content": [
-                            {"type": "image", "image": image_path},
-                            {"type": "text", "text": f"How many object(s) are in this image? Answer:"},
-                        ],
-                    }
-                ]
-                batch_messages.append(messages)
-            
             if is_qwen3:
                 inputs = processor.apply_chat_template(
                     batch_messages,
@@ -258,22 +187,28 @@ def main():
                     add_generation_prompt=True,
                     return_dict=True,
                     return_tensors="pt",
-                    padding=True
+                    padding=True,
                 )
             else:
-                batch_texts = [processor.apply_chat_template(m, tokenize=False, add_generation_prompt=True) for m in batch_messages]
+                batch_texts = [
+                    processor.apply_chat_template(msg, tokenize=False, add_generation_prompt=True)
+                    for msg in batch_messages
+                ]
                 batch_images = []
                 batch_videos = []
-                for m in batch_messages:
+                for msg in batch_messages:
                     if HAS_QWEN_UTILS:
-                        imgs, vids = process_vision_info(m)
+                        image_inputs, video_inputs = process_vision_info(msg)
                     else:
-                        imgs, vids = process_vision_info_fallback(m)
-                    if imgs: batch_images.extend(imgs)
-                    if vids: batch_videos.extend(vids)
-                
-                if not batch_videos: batch_videos = None
-                
+                        image_inputs, video_inputs = process_vision_info_fallback(msg)
+                    if image_inputs:
+                        batch_images.extend(image_inputs)
+                    if video_inputs:
+                        batch_videos.extend(video_inputs)
+
+                if not batch_videos:
+                    batch_videos = None
+
                 inputs = processor(
                     text=batch_texts,
                     images=batch_images,
@@ -282,73 +217,166 @@ def main():
                     return_tensors="pt",
                 )
 
-            inputs = inputs.to(model.device)
+            inputs = inputs.to(model_device)
 
-            # Forward pass
             with torch.no_grad():
                 outputs = model(**inputs, output_hidden_states=True)
-                
-            # Extract hidden states
-            # Find last token indices robustly (handling left or right padding)
-            # cumsum() -> 1, 2, 3.. for 1s. argmax finds the last index of max value if strictly increasing?
-            # No, argmax finds FIRST occurrence of max. 
-            # If 0 0 1 1 1 (left pad): cumsum 0 0 1 2 3. Max is 3. Argmax is index 4. CORRECT.
-            # If 1 1 1 0 0 (right pad): cumsum 1 2 3 3 3. Max is 3. Argmax is index 2. CORRECT.
+
             last_token_indices = inputs.attention_mask.cumsum(dim=1).argmax(dim=1)
-            
-            # Iterate over batch
-            for b_idx in range(len(batch_items)):
-                item_id = batch_items[b_idx]['id']
+            for b_idx, item in enumerate(valid_items):
                 idx = last_token_indices[b_idx]
-                
                 sample_layers = tuple(
-                    layer[b_idx, idx, :].view(1, 1, -1).cpu().clone() 
+                    layer[b_idx, idx, :].view(1, 1, -1).cpu().clone()
                     for layer in outputs.hidden_states
                 )
-                id_to_hidden[item_id] = sample_layers
+                id_to_hidden[item["id"]] = sample_layers
 
-            # Generate responses
-            generated_ids = model.generate(**inputs, max_new_tokens=128)
-            
-            # Trim input
+            with torch.no_grad():
+                generated_ids = model.generate(**inputs, max_new_tokens=128, do_sample=False)
             generated_ids_trimmed = [
                 out_ids[len(in_ids) :] for in_ids, out_ids in zip(inputs.input_ids, generated_ids)
             ]
-            
-            for gen_seq in generated_ids_trimmed:
-                all_generated_ids.append(gen_seq.cpu())
+            decoded = processor.batch_decode(
+                generated_ids_trimmed,
+                skip_special_tokens=True,
+                clean_up_tokenization_spaces=False,
+            )
 
-            # Clean up
+            for item, text in zip(valid_items, decoded):
+                item["model_response"] = text
+
             del outputs
-            del inputs
             del generated_ids
-            torch.cuda.empty_cache()
-
-        except Exception as e:
-            print(f"Error processing batch starting at {i}: {e}")
+            del inputs
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except Exception as exc:
+            print(f"[WARN] Failed batch starting at index {i}: {exc}")
             continue
 
-    # Decode all responses
-    print(f"Decoding {len(all_generated_ids)} responses...")
-    output_texts = processor.batch_decode(
-        all_generated_ids, skip_special_tokens=True, clean_up_tokenization_spaces=False
-    )
-    
-    for item, text in zip(metadata, output_texts):
-        item['model_response'] = text
+    return id_to_hidden
 
-    # Save hidden states
-    model_name_slug = MODEL_ID.split('/')[-1]
-    dataset_name_slug = args.data_dir.split('/')[-1]
-    output_path = os.path.join("generate_response_and_activation", f"{model_name_slug}_{dataset_name_slug}_hidden_states.pt")
+
+def collect_internvl_activations(model, tokenizer, metadata, data_dir):
+    id_to_hidden = {}
+    print("Processing InternVL samples one-by-one (batch_size is ignored for this backend)...")
+
+    for item in tqdm(metadata):
+        image_path = resolve_counting_image_path(item, data_dir)
+        if image_path is None:
+            print(f"[WARN] Could not resolve image path for sample {item.get('id')}. Skipping.")
+            continue
+
+        try:
+            response, sample_layers = run_internvl_chat_with_all_activations(
+                model=model,
+                tokenizer=tokenizer,
+                image_path=image_path,
+                query=INTERNVL_QUERY,
+                max_new_tokens=128,
+            )
+        except Exception as exc:
+            print(f"[WARN] InternVL failed on sample {item.get('id')}: {exc}")
+            continue
+
+        if sample_layers is None:
+            print(
+                f"[WARN] Could not capture hidden states for sample {item.get('id')}. "
+                "Skipping sample."
+            )
+            continue
+
+        id_to_hidden[item["id"]] = sample_layers
+        item["model_response"] = response
+
+    return id_to_hidden
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument(
+        "--model_id",
+        type=str,
+        default="Qwen/Qwen3-VL-2B-Instruct",
+        help="HuggingFace model ID",
+    )
+    parser.add_argument(
+        "--data_dir",
+        type=str,
+        default="data/sing_col_sing_shape",
+        help="Path to data directory",
+    )
+    parser.add_argument("--batch_size", type=int, default=8, help="Batch size")
+    parser.add_argument("--seed", type=int, default=42, help="Random seed")
+    parser.add_argument(
+        "--output_dir",
+        type=str,
+        default="generate_response_and_activation",
+        help="Directory to save activations and generated responses",
+    )
+    args = parser.parse_args()
+
+    seed_everything(args.seed)
+    os.makedirs(args.output_dir, exist_ok=True)
+
+    metadata_path = os.path.join(args.data_dir, "metadata.jsonl")
+    if not os.path.exists(metadata_path):
+        print(f"Error: {metadata_path} not found.")
+        return
+
+    with open(metadata_path, "r") as f:
+        metadata = [json.loads(line) for line in f]
+    for item in metadata:
+        item.setdefault("model_response", "")
+
+    print(f"Loaded {len(metadata)} samples.")
+
+    try:
+        model_family = detect_model_family(args.model_id)
+    except ValueError as exc:
+        print(f"Error: {exc}")
+        return
+
+    print(f"Detected model family: {model_family}")
+    print(f"Loading model: {args.model_id}")
+
+    try:
+        if model_family == MODEL_FAMILY_QWEN:
+            model, processor = load_qwen_model_and_processor(args.model_id)
+            id_to_hidden = collect_qwen_activations(
+                model=model,
+                processor=processor,
+                metadata=metadata,
+                data_dir=args.data_dir,
+                batch_size=args.batch_size,
+            )
+        elif model_family == MODEL_FAMILY_INTERNVL:
+            model, tokenizer = load_internvl_model_and_tokenizer(args.model_id)
+            id_to_hidden = collect_internvl_activations(
+                model=model,
+                tokenizer=tokenizer,
+                metadata=metadata,
+                data_dir=args.data_dir,
+            )
+        else:
+            print(f"Error: unsupported model family '{model_family}'")
+            return
+    except Exception as exc:
+        print(f"Failed to load or run model: {exc}")
+        return
+
+    model_tag = normalize_model_tag(args.model_id)
+    dataset_name_slug = os.path.basename(os.path.normpath(args.data_dir))
+
+    output_path = os.path.join(args.output_dir, f"{model_tag}_{dataset_name_slug}_hidden_states.pt")
     torch.save(id_to_hidden, output_path)
-    print(f"Saved hidden states to {output_path}")
-    
-    # Save responses
-    response_path = os.path.join("generate_response_and_activation", f"{model_name_slug}_{dataset_name_slug}_responses.json")
-    with open(response_path, 'w') as f:
+    print(f"Saved hidden states ({len(id_to_hidden)} samples) to {output_path}")
+
+    response_path = os.path.join(args.output_dir, f"{model_tag}_{dataset_name_slug}_responses.json")
+    with open(response_path, "w") as f:
         json.dump(metadata, f, indent=2)
     print(f"Saved responses to {response_path}")
+
 
 if __name__ == "__main__":
     main()

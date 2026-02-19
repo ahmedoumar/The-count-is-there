@@ -1,6 +1,24 @@
 import torch
 import numpy as np
 
+COUNT_CLASS_MIN = 1
+COUNT_CLASS_MAX = 9
+NUM_COUNT_CLASSES = COUNT_CLASS_MAX - COUNT_CLASS_MIN + 1
+
+def _to_zero_based_count_labels(labels):
+    labels = labels.long()
+    if torch.any((labels < COUNT_CLASS_MIN) | (labels > COUNT_CLASS_MAX)):
+        min_label = labels.min().item()
+        max_label = labels.max().item()
+        raise ValueError(
+            f"Count labels must be in [{COUNT_CLASS_MIN}, {COUNT_CLASS_MAX}], "
+            f"got min={min_label}, max={max_label}."
+        )
+    return labels - COUNT_CLASS_MIN
+
+def _to_count_values(class_indices):
+    return class_indices.long() + COUNT_CLASS_MIN
+
 class CircularProbe(torch.nn.Module):
     def __init__(self, embedding_size, basis=10, bias=False):
         super(CircularProbe, self).__init__()
@@ -43,6 +61,8 @@ class CircularErrorDetector(torch.nn.Module):
         self.projection_1 = torch.nn.Linear(embedding_size, 2, bias=bias)
         self.projection_2 = torch.nn.Linear(embedding_size, 2, bias=bias)
         self.basis = basis
+        # Learned mapping from circular angle features to binary logit
+        self.classifier = torch.nn.Linear(2, 1)
 
     def forward(self, x):
         #x: [batch_size, embedding_size]
@@ -52,7 +72,11 @@ class CircularErrorDetector(torch.nn.Module):
         angle_1 = torch.atan2(projected_1[...,1], projected_1[...,0]) #[batch_size]
         angle_2 = torch.atan2(projected_2[...,1], projected_2[...,0])
 
-        return torch.sigmoid(angle_1 - angle_2)
+        diff = angle_1 - angle_2
+        # Encode angle difference as [cos, sin] to preserve circular geometry
+        angle_features = torch.stack([torch.cos(diff), torch.sin(diff)], dim=-1)
+        logit = self.classifier(angle_features).squeeze(-1)
+        return logit
 
 '''
 embedding_size = 3
@@ -286,22 +310,23 @@ def train_mlp_probe(X, Y, epochs=1000, lr=0.001):
     # Print Y distribution
     y_values = Y.detach().cpu().numpy()
     print("Training data Y distribution:")
-    for i in range(10):
+    for i in range(1, 10):
         count = (y_values == i).sum()
         print(f"Number {i} appears {count} times in training data")
     
     embedding_size = X.shape[-1]
-    num_classes = 10  # For digits 0-9
+    num_classes = NUM_COUNT_CLASSES  # For digits 1-9
     mlp_probe = MLP(embedding_size, 512, num_classes)
     mlp_probe = mlp_probe.to(device)
     
     optimizer = torch.optim.Adam(mlp_probe.parameters(), lr=lr)
     criterion = torch.nn.CrossEntropyLoss()
+    Y_class = _to_zero_based_count_labels(Y)
     
     for epoch in range(epochs):
         optimizer.zero_grad()
         outputs = mlp_probe(X)
-        loss = criterion(outputs, Y)
+        loss = criterion(outputs, Y_class)
         loss.backward()
         optimizer.step()
     
@@ -316,15 +341,16 @@ def test_probe_mlp(X, Y, probe):
     # Print Y distribution
     y_values = Y.detach().cpu().numpy()
     print("Test data Y distribution:")
-    for i in range(10):
+    for i in range(1, 10):
         count = (y_values == i).sum()
         print(f"Number {i} appears {count} times in test data")
     
     probe = probe.to(device)
     probe.eval()
     with torch.no_grad():
-        _, y_pred = torch.max(probe(X), 1)
-    correct_predictions = (y_pred == Y).float()
+        _, y_pred_idx = torch.max(probe(X), 1)
+        y_pred = _to_count_values(y_pred_idx)
+    correct_predictions = (y_pred == Y.long()).float()
     accuracy = correct_predictions.mean().item()
     return accuracy
 
@@ -337,20 +363,21 @@ def train_logistic_probe(X, Y, epochs=1000, lr=0.001):
     # Print Y distribution
     y_values = Y.detach().cpu().numpy()
     print("Training data Y distribution:")
-    for i in range(10):
+    for i in range(1, 10):
         count = (y_values == i).sum()
         print(f"Number {i} appears {count} times in training data")
 
     embedding_size = X.shape[-1]
-    logistic_probe = MultiClassLogisticRegression(embedding_size, 10)
+    logistic_probe = MultiClassLogisticRegression(embedding_size, NUM_COUNT_CLASSES)
     logistic_probe = logistic_probe.to(device)
 
     optimizer = torch.optim.Adam(logistic_probe.parameters(), lr=lr)
     criterion = torch.nn.CrossEntropyLoss()
+    Y_class = _to_zero_based_count_labels(Y)
     for epoch in range(epochs):
         optimizer.zero_grad()
         outputs = logistic_probe(X)
-        loss = criterion(outputs, Y)
+        loss = criterion(outputs, Y_class)
         loss.backward()
         optimizer.step()
 
@@ -365,7 +392,7 @@ def test_probe_logistic(X, Y, probe):
     # Print Y distribution
     y_values = Y.detach().cpu().numpy()
     print("Test data Y distribution:")
-    for i in range(10):
+    for i in range(1, 10):
         count = (y_values == i).sum()
         print(f"Number {i} appears {count} times in test data")
     
@@ -373,8 +400,9 @@ def test_probe_logistic(X, Y, probe):
     probe.eval()
     with torch.no_grad():
         outputs = probe(X)
-        _, y_pred = torch.max(outputs, 1)
-    correct_predictions = (y_pred == Y).float()
+        _, y_pred_idx = torch.max(outputs, 1)
+        y_pred = _to_count_values(y_pred_idx)
+    correct_predictions = (y_pred == Y.long()).float()
     accuracy = correct_predictions.mean().item()
     return accuracy
 
@@ -393,34 +421,36 @@ def train_logistic_error_detector_seperately(X, Y_model, Y_true, epochs=1000, lr
     y_model_values = Y_model.detach().cpu().numpy()
     y_true_values = Y_true.detach().cpu().numpy()
     print("Training data Y_model and Y_true distributions:")
-    for i in range(10):
+    for i in range(1, 10):
         count_model = (y_model_values == i).sum()
         count_true = (y_true_values == i).sum()
         print(f"Number {i} appears {count_model} times in Y_model and {count_true} times in Y_true")
     
     embedding_size = X.shape[-1]
-    logistic_probe_1 = MultiClassLogisticRegression(embedding_size, 10)
+    logistic_probe_1 = MultiClassLogisticRegression(embedding_size, NUM_COUNT_CLASSES)
     logistic_probe_1 = logistic_probe_1.to(device)
-    logistic_probe_2 = MultiClassLogisticRegression(embedding_size, 10)
+    logistic_probe_2 = MultiClassLogisticRegression(embedding_size, NUM_COUNT_CLASSES)
     logistic_probe_2 = logistic_probe_2.to(device)
     
     # Train the two probes separately
     optimizer_1 = torch.optim.Adam(logistic_probe_1.parameters(), lr=lr)
     optimizer_2 = torch.optim.Adam(logistic_probe_2.parameters(), lr=lr)
     criterion = torch.nn.CrossEntropyLoss()
+    Y_model_class = _to_zero_based_count_labels(Y_model)
+    Y_true_class = _to_zero_based_count_labels(Y_true)
     
     for epoch in range(epochs):
         # Train probe 1 on model outputs
         optimizer_1.zero_grad()
         outputs_1 = logistic_probe_1(X)
-        loss_1 = criterion(outputs_1, Y_model)
+        loss_1 = criterion(outputs_1, Y_model_class)
         loss_1.backward()
         optimizer_1.step()
         
         # Train probe 2 on true answers
         optimizer_2.zero_grad()
         outputs_2 = logistic_probe_2(X)
-        loss_2 = criterion(outputs_2, Y_true)
+        loss_2 = criterion(outputs_2, Y_true_class)
         loss_2.backward()
         optimizer_2.step()
     
@@ -441,17 +471,22 @@ def train_mlp_error_detector(X, Y, epochs=1000, lr=0.001):
         count = (y_values == i).sum()
         print(f"Class {i} appears {count} times in training data")
     
+    num_neg = (y_values == 0).sum()
+    num_pos = (y_values == 1).sum()
+    pos_weight = torch.tensor([num_neg / num_pos], device=device) if num_pos > 0 else torch.tensor([1.0], device=device)
+    print(f"Using pos_weight: {pos_weight.item():.4f}")
+
     embedding_size = X.shape[-1]
-    mlp_probe = MLP(embedding_size, 512, 2)  # Binary classification
+    mlp_probe = MLP(embedding_size, 512, 1)  # Binary classification with 1 output (logit)
     mlp_probe = mlp_probe.to(device)
     
     optimizer = torch.optim.Adam(mlp_probe.parameters(), lr=lr)
-    criterion = torch.nn.CrossEntropyLoss()
+    criterion = torch.nn.BCEWithLogitsLoss(pos_weight=pos_weight)
     
     for epoch in range(epochs):
         optimizer.zero_grad()
         outputs = mlp_probe(X)
-        loss = criterion(outputs, Y)
+        loss = criterion(outputs, Y.float().view(-1, 1))
         loss.backward()
         optimizer.step()
     
@@ -469,34 +504,36 @@ def train_mlp_error_detector_seperately(X, Y_model, Y_true, epochs=1000, lr=0.00
     y_model_values = Y_model.detach().cpu().numpy()
     y_true_values = Y_true.detach().cpu().numpy()
     print("Training data Y_model and Y_true distributions:")
-    for i in range(10):
+    for i in range(1, 10):
         count_model = (y_model_values == i).sum()
         count_true = (y_true_values == i).sum()
         print(f"Number {i} appears {count_model} times in Y_model and {count_true} times in Y_true")
     
     embedding_size = X.shape[-1]
-    mlp_probe_1 = MLP(embedding_size, 512, 10)
+    mlp_probe_1 = MLP(embedding_size, 512, NUM_COUNT_CLASSES)
     mlp_probe_1 = mlp_probe_1.to(device)
-    mlp_probe_2 = MLP(embedding_size, 512, 10)
+    mlp_probe_2 = MLP(embedding_size, 512, NUM_COUNT_CLASSES)
     mlp_probe_2 = mlp_probe_2.to(device)
     
     # Train the two probes separately
     optimizer_1 = torch.optim.Adam(mlp_probe_1.parameters(), lr=lr)
     optimizer_2 = torch.optim.Adam(mlp_probe_2.parameters(), lr=lr)
     criterion = torch.nn.CrossEntropyLoss()
+    Y_model_class = _to_zero_based_count_labels(Y_model)
+    Y_true_class = _to_zero_based_count_labels(Y_true)
     
     for epoch in range(epochs):
         # Train probe 1 on model outputs
         optimizer_1.zero_grad()
         outputs_1 = mlp_probe_1(X)
-        loss_1 = criterion(outputs_1, Y_model)
+        loss_1 = criterion(outputs_1, Y_model_class)
         loss_1.backward()
         optimizer_1.step()
         
         # Train probe 2 on true answers
         optimizer_2.zero_grad()
         outputs_2 = mlp_probe_2(X)
-        loss_2 = criterion(outputs_2, Y_true)
+        loss_2 = criterion(outputs_2, Y_true_class)
         loss_2.backward()
         optimizer_2.step()
     
@@ -564,13 +601,18 @@ def train_circular_error_detector_jointly(X, Y, epochs=10000, lr=0.001):
     circular_probe = CircularErrorDetector(embedding_size, 10, False)
     circular_probe = circular_probe.to(device)
     
+    num_neg = (y_values == 0).sum()
+    num_pos = (y_values == 1).sum()
+    pos_weight = torch.tensor([num_neg / num_pos], device=device) if num_pos > 0 else torch.tensor([1.0], device=device)
+    print(f"Using pos_weight: {pos_weight.item():.4f}")
+
     optimizer = torch.optim.Adam(circular_probe.parameters(), lr=lr)
-    criterion = torch.nn.BCELoss()
+    criterion = torch.nn.BCEWithLogitsLoss(pos_weight=pos_weight)
     
     for epoch in range(epochs):
         optimizer.zero_grad()
         outputs = circular_probe(X)
-        loss = criterion(outputs, Y.float())
+        loss = criterion(outputs, Y.float().view(-1))
         loss.backward()
         optimizer.step()
     
@@ -638,7 +680,10 @@ def test_mlp_error_detector(X, Y, probe):
     probe.eval()
     
     with torch.no_grad():
-        _, y_pred = torch.max(probe(X), 1)
+        outputs = probe(X)
+        # Apply sigmoid and threshold
+        probs = torch.sigmoid(outputs)
+        y_pred = (probs > 0.5).float().view(-1)
     
     # Calculate metrics - treating 1 (correct) as positive class
     TP = ((y_pred == 0) & (Y == 0)).float().sum().item()
@@ -763,7 +808,8 @@ def test_circular_error_detector_jointly(X, Y, probe):
     
     with torch.no_grad():
         predicted_result = probe(X)
-        predicted_labels = (predicted_result > 0.5).int()
+        predicted_probs = torch.sigmoid(predicted_result)
+        predicted_labels = (predicted_probs > 0.5).int()
     
     # Calculate metrics - treating 1 (correct) as positive class
     TP = ((predicted_labels == 0) & (Y == 0)).float().sum().item()
