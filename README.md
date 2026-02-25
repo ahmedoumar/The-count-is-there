@@ -1,47 +1,94 @@
 # VLM Counting Error Probing
 
-This repository contains code for probing and correcting counting errors in Vision Language Models (VLMs), specifically focusing on models like Qwen-VL.
+This repository runs and analyzes detector-guided self-correction for counting errors in VLMs (InternVL2 and Qwen3-VL variants), with multi-seed experiment outputs and paper-ready analysis artifacts.
 
-## Project Structure
+## Repository Layout
 
-- **`arithmetic-error-probing/`**: Main package containing the core logic.
-  - **`data/`**: dataset images and metadata.
-  - **`generate_response_and_activation/`**: Scripts to generate model responses and extract internal activations.
-  - **`train/`**: Scripts to train various probes (Ridge, MLP, Logistic, Circular) and error detectors.
-  - **`self_correction/`**: Scripts to perform self-correction using the trained error detectors.
-  - **`visualization/`**: Tools for visualizing probing results and error correction performance.
-- **`run_pipeline.sh`**: The main entry point script to run the entire pipeline from data generation to self-correction.
+- `arithmetic-error-probing/`
+  - Core package for data generation, activation extraction, probe/error-detector training, and self-correction.
+  - Includes datasets under `data/` and result folders such as:
+    - `probing_results_SEED_6`
+    - `probing_results_SEED_24`
+    - `probing_results_SEED_42`
+    - `probing_results_2K_epochs_seed_42`
+    - `probing_results_10K_epochs_seed_42`
+- `analysis_tmp/paper_analysis/`
+  - Reproducible aggregation/statistics/plot pipeline for detector + probe analyses.
+- Top-level run scripts:
+  - `run_pipeline.sh` (single model + dataset + seed)
+  - `run_batch_pipeline.sh` (loops over all datasets for a model, across seeds 6/24/42)
+  - `run_online_self_correction_best_probes.sh` (online correction sweep over best detector probes)
 
-## Usage
+## Quick Start
 
-### Prerequisites
+### 1) Environment
 
-Ensure you have a Python environment set up with the necessary dependencies (PyTorch, Transformers, etc.).
+Use your Python environment with `torch`, `transformers`, `numpy`, `pandas`, `scipy`, `matplotlib`, and model-specific dependencies.
 
-### Running the Pipeline
-
-The primary way to run the experiments is using the provided shell script:
-
-```bash
-./run_pipeline.sh
-```
-
-This script performs the following steps:
-1.  **Get Activations**: Generates model responses and captures hidden states.
-2.  **Train Probes**: Trains standard probes (Ridge, MLP, Logistic, Circular).
-3.  **Train Error Detectors**: Trains specific error detectors.
-4.  **Self-Correction**: Uses the error detectors to guide the model to correct its outputs.
-
-### Configuration
-
-You can modify variables in `run_pipeline.sh` to change the model, dataset, or batch size:
+If you use the local virtual environment:
 
 ```bash
-MODEL_ID="Qwen/Qwen3-VL-8B-Instruct"
-DATASET_NAME="sing_col_sing_shape"
-BATCH_SIZE=1
+source .vis_arith_proj/bin/activate
 ```
 
-## Data
+### 2) Run a Single Pipeline Job
 
-The `data` directory contains the image datasets used for the counting tasks. Each subfolder (e.g., `sing_col_sing_shape`) typically contains an `images` folder and a `metadata.jsonl` file.
+```bash
+./run_pipeline.sh <MODEL_ID> <DATASET_NAME> [SEED]
+```
+
+Example:
+
+```bash
+./run_pipeline.sh Qwen/Qwen3-VL-2B-Instruct diff_col_diff_shape 42
+```
+
+Supported counting datasets:
+- `diff_col_diff_shape`
+- `sing_col_diff_shape`
+- `sing_col_sing_shape`
+
+### 3) Run Batch Jobs for One Model
+
+```bash
+./run_batch_pipeline.sh Qwen/Qwen3-VL-2B-Instruct
+```
+
+This loops over seeds `6 24 42` and all three counting datasets.
+
+### 4) Run Online Self-Correction Sweep
+
+```bash
+./run_online_self_correction_best_probes.sh
+```
+
+Optional overrides are passed via environment variables, e.g.:
+
+```bash
+SEEDS="6 24 42" \
+MODELS="Qwen3-VL-2B-Instruct InternVL2-4B Qwen3-VL-8B-Instruct" \
+PROBES="mlp logistic_seperately circular_seperately circular_jointly" \
+./run_online_self_correction_best_probes.sh
+```
+
+## Analysis Pipeline
+
+Build the paper analysis tables/plots from run artifacts:
+
+```bash
+python analysis_tmp/paper_analysis/build_paper_analysis.py
+```
+
+Main outputs are written to:
+- `analysis_tmp/paper_analysis/*.csv`
+- `analysis_tmp/paper_analysis/stats_with_fdr.json`
+- `analysis_tmp/paper_analysis/summary_snapshot.json`
+- `analysis_tmp/paper_analysis/plots/`
+
+See `analysis_tmp/paper_analysis/README.md` for full options.
+
+## Notes
+
+- Large intermediate tensors (`*.pt`) are ignored by `.gitignore`.
+- Run logs are emitted as `nohup_2K_seed_*.out` at repo root.
+- The upstream/original project README is in `arithmetic-error-probing/README.md`.
