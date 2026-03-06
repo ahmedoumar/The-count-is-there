@@ -188,6 +188,7 @@ def collect_qwen_activations(model, processor, metadata, data_dir, batch_size):
                     return_dict=True,
                     return_tensors="pt",
                     padding=True,
+                    enable_thinking=False,  # disable reasoning tokens for reproducibility
                 )
             else:
                 batch_texts = [
@@ -232,7 +233,12 @@ def collect_qwen_activations(model, processor, metadata, data_dir, batch_size):
                 id_to_hidden[item["id"]] = sample_layers
 
             with torch.no_grad():
-                generated_ids = model.generate(**inputs, max_new_tokens=128, do_sample=False)
+                generated_ids = model.generate(
+                    **inputs,
+                    max_new_tokens=128,
+                    do_sample=False,
+                    num_beams=1,  # greedy decoding
+                )
             generated_ids_trimmed = [
                 out_ids[len(in_ids) :] for in_ids, out_ids in zip(inputs.input_ids, generated_ids)
             ]

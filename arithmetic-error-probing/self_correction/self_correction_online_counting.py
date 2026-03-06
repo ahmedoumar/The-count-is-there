@@ -84,6 +84,11 @@ INTERVENTION_MESSAGES = {
 }
 MESSAGE_TYPES = tuple(INTERVENTION_MESSAGES.keys())
 
+WORD_TO_INT = {
+    'zero': 0, 'one': 1, 'two': 2, 'three': 3, 'four': 4,
+    'five': 5, 'six': 6, 'seven': 7, 'eight': 8, 'nine': 9, 'ten': 10,
+}
+
 
 def process_vision_info_fallback(messages):
     images = []
@@ -105,12 +110,19 @@ def process_vision_info_fallback(messages):
 def parse_response(response):
     if not isinstance(response, str):
         return 0
+    # Step 1: preferred format {N}
     match = re.search(r"\{(\d+)\}", response)
     if match:
         return int(match.group(1))
+    # Step 2: any digit sequence (take last occurrence)
     numbers = re.findall(r"\d+", response)
     if numbers:
         return int(numbers[-1])
+    # Step 3: spelled-out number word (e.g. "four objects")
+    lower = response.lower()
+    for word, val in WORD_TO_INT.items():
+        if re.search(rf"\b{word}\b", lower):
+            return val
     return 0
 
 
@@ -265,7 +277,12 @@ def ensure_qwen3_runtime_support(model_id):
 
 
 def build_qwen_inputs(processor, messages, device):
-    text = processor.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+    text = processor.apply_chat_template(
+        messages,
+        tokenize=False,
+        add_generation_prompt=True,
+        enable_thinking=False,  # disable reasoning tokens for reproducibility
+    )
     if HAS_QWEN_UTILS:
         image_inputs, video_inputs = process_vision_info(messages)
     else:
@@ -290,6 +307,7 @@ def generate_qwen_response(model, processor, inputs, max_new_tokens):
             **inputs,
             max_new_tokens=max_new_tokens,
             do_sample=False,
+            num_beams=1,  # greedy decoding
         )
     generated_ids_trimmed = [
         out_ids[len(in_ids) :] for in_ids, out_ids in zip(inputs.input_ids, generated_ids)

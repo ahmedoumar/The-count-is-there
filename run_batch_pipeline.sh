@@ -13,7 +13,7 @@ fi
 
 MODEL_ID="$1"
 SEEDS=(6 24 42)
-DATASETS=(diff_col_diff_shape sing_col_diff_shape sing_col_sing_shape)
+DATASETS=diff_col_sing_shape #(diff_col_sing_shape diff_col_diff_shape sing_col_diff_shape sing_col_sing_shape)
 
 cd /workspace/Ahmed/arithmetic-error-probing || exit 1
 

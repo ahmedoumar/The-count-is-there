@@ -262,6 +262,80 @@ def parse_correction_runs(seed_results_glob: str) -> pd.DataFrame:
     return df
 
 
+# Regex for baseline result files (naive_baseline and random_k).
+BASELINE_FILE_RE = re.compile(
+    r"self_correction_results__msg_stronger__source_"
+    r"(naive_baseline|random_k)_error_detector_detailed_results_"
+    r"(mlp|circular_seperately|logistic_seperately|circular_jointly)_"
+    r"(diff_col_diff_shape|sing_col_diff_shape|sing_col_sing_shape)_(.+)\.json$"
+)
+
+
+def parse_baseline_runs(seed_results_glob: str) -> pd.DataFrame:
+    """Parse naive-baseline and random-K baseline JSON results.
+
+    Returns a DataFrame with columns:
+        seed, model, dataset, detector, baseline_type,
+        accuracy_before, accuracy_after, delta_acc_pp,
+        randomk_k, randomk_intervention_rate
+    Each row corresponds to one (seed, model, dataset, detector, baseline_type) combination.
+    """
+    rows: List[dict] = []
+    seed_dirs = sorted(glob.glob(seed_results_glob))
+    for seed_dir in seed_dirs:
+        seed_dir_p = Path(seed_dir)
+        seed_match = re.search(r"SEED_(\d+)$", seed_dir_p.name)
+        if not seed_match:
+            continue
+        seed = int(seed_match.group(1))
+
+        for btype_prefix in ("naive_baseline", "random_k"):
+            pattern = f"self_correction_results__msg_stronger__source_{btype_prefix}_error_detector_detailed_results_*.json"
+            for p in sorted(seed_dir_p.glob(pattern)):
+                m = BASELINE_FILE_RE.match(p.name)
+                if not m:
+                    continue
+                baseline_type, detector, dataset, model = m.groups()
+
+                with p.open("r") as f:
+                    payload = json.load(f)
+
+                metrics = payload.get("metrics", {})
+                acc_before = _safe_float(metrics.get("accuracy_before"))
+                acc_after = _safe_float(metrics.get("accuracy_after"))
+                delta_pp = (acc_after - acc_before) * 100.0
+
+                row = {
+                    "seed": seed,
+                    "model": model,
+                    "dataset": dataset,
+                    "detector": detector,
+                    "baseline_type": baseline_type,
+                    "bl_accuracy_before": acc_before,
+                    "bl_accuracy_after": acc_after,
+                    "bl_delta_acc_pp": delta_pp,
+                }
+
+                # Random-K has budget info.
+                if baseline_type == "random_k":
+                    row["randomk_k"] = _safe_int(payload.get("k"))
+                    row["randomk_intervention_rate"] = _safe_float(
+                        payload.get("intervention_rate")
+                    )
+                else:
+                    row["randomk_k"] = np.nan
+                    row["randomk_intervention_rate"] = np.nan
+
+                rows.append(row)
+
+    df = pd.DataFrame(rows)
+    if not df.empty:
+        df = df.sort_values(
+            ["baseline_type", "model", "dataset", "detector", "seed"]
+        ).reset_index(drop=True)
+    return df
+
+
 def parse_nohup_logs(nohup_glob: str) -> pd.DataFrame:
     rows: List[dict] = []
     for path in sorted(glob.glob(nohup_glob)):
@@ -1419,6 +1493,8 @@ def write_outputs(
     out_dir: Path,
     run_df: pd.DataFrame,
     nohup_df: pd.DataFrame,
+    baseline_df: pd.DataFrame,
+    baseline_summary_df: pd.DataFrame,
     summary_mdd_df: pd.DataFrame,
     summary_global_df: pd.DataFrame,
     pair_detector_df: pd.DataFrame,
@@ -1436,6 +1512,8 @@ def write_outputs(
 
     run_df.to_csv(out_dir / "run_level_metrics.csv", index=False)
     nohup_df.to_csv(out_dir / "nohup_integrity.csv", index=False)
+    baseline_df.to_csv(out_dir / "baseline_comparison.csv", index=False)
+    baseline_summary_df.to_csv(out_dir / "baseline_summary.csv", index=False)
     summary_mdd_df.to_csv(out_dir / "summary_by_model_dataset_detector.csv", index=False)
     summary_global_df.to_csv(out_dir / "global_detector_summary.csv", index=False)
     pair_detector_df.to_csv(out_dir / "pairwise_detector_tests.csv", index=False)
@@ -1492,6 +1570,69 @@ def main() -> None:
         raise RuntimeError("No nohup logs parsed. Check --nohup_glob.")
 
     run_df = attach_detector_f1(run_df, nohup_df)
+
+    # ---- Baseline parsing & merge ----
+    baseline_df = parse_baseline_runs(args.seed_results_glob)
+    if baseline_df.empty:
+        raise RuntimeError("No baseline result files parsed. Check seed result directories.")
+
+    # Pivot naive accuracy-after onto run_df (keyed on seed, model, dataset; constant across detectors).
+    naive_df = baseline_df.loc[baseline_df["baseline_type"] == "naive_baseline"].copy()
+    naive_consistency = naive_df.groupby(["seed", "model", "dataset"], as_index=False).agg(
+        n_after=("bl_accuracy_after", "nunique"),
+        n_delta=("bl_delta_acc_pp", "nunique"),
+    )
+    bad_naive = naive_consistency[(naive_consistency["n_after"] > 1) | (naive_consistency["n_delta"] > 1)]
+    if not bad_naive.empty:
+        raise RuntimeError(
+            "Naive baseline is inconsistent across detectors for at least one "
+            "(seed, model, dataset) group. This should be detector-independent."
+        )
+    naive_pivot = (
+        naive_df.groupby(["seed", "model", "dataset"], as_index=False)
+        .agg(
+            naive_acc_after=("bl_accuracy_after", "mean"),
+            naive_delta_pp=("bl_delta_acc_pp", "mean"),
+        )
+    )
+    run_df = run_df.merge(naive_pivot, on=["seed", "model", "dataset"], how="left")
+
+    # Pivot random-K accuracy-after onto run_df (keyed on seed, model, dataset, detector).
+    randomk_df = baseline_df.loc[baseline_df["baseline_type"] == "random_k"].copy()
+    randomk_cardinality = (
+        randomk_df.groupby(["seed", "model", "dataset", "detector"], as_index=False).size()
+    )
+    bad_randomk = randomk_cardinality[randomk_cardinality["size"] != 1]
+    if not bad_randomk.empty:
+        raise RuntimeError(
+            "Expected exactly one random-K baseline row per "
+            "(seed, model, dataset, detector)."
+        )
+    randomk_pivot = randomk_df.rename(columns={
+        "bl_accuracy_after": "randomk_acc_after",
+        "bl_delta_acc_pp": "randomk_delta_pp",
+    })[["seed", "model", "dataset", "detector", "randomk_acc_after", "randomk_delta_pp",
+        "randomk_k", "randomk_intervention_rate"]]
+    run_df = run_df.merge(randomk_pivot, on=["seed", "model", "dataset", "detector"], how="left")
+
+    # Build a model×dataset baseline summary (averaging over seeds and detectors).
+    baseline_summary_df = (
+        run_df.groupby(["model", "dataset"], as_index=False)
+        .agg(
+            acc_before_mean=("accuracy_before", "mean"),
+            naive_acc_after_mean=("naive_acc_after", "mean"),
+            naive_delta_pp_mean=("naive_delta_pp", "mean"),
+            randomk_acc_after_mean=("randomk_acc_after", "mean"),
+            randomk_delta_pp_mean=("randomk_delta_pp", "mean"),
+            ours_acc_after_mean=("accuracy_after", "mean"),
+            ours_delta_pp_mean=("delta_acc_pp", "mean"),
+        )
+    )
+    # Convert accuracy columns to percentages for readability.
+    for col in ["acc_before_mean", "naive_acc_after_mean", "randomk_acc_after_mean", "ours_acc_after_mean"]:
+        baseline_summary_df[col] = (baseline_summary_df[col] * 100.0).round(2)
+    for col in ["naive_delta_pp_mean", "randomk_delta_pp_mean", "ours_delta_pp_mean"]:
+        baseline_summary_df[col] = baseline_summary_df[col].round(2)
 
     probe_layer_df, probe_best_df = parse_probe_metadata(args.seed_results_glob)
     if probe_layer_df.empty or probe_best_df.empty:
@@ -1620,6 +1761,8 @@ def main() -> None:
         out_dir=out_dir,
         run_df=run_df,
         nohup_df=nohup_df,
+        baseline_df=baseline_df,
+        baseline_summary_df=baseline_summary_df,
         summary_mdd_df=summary_mdd_df,
         summary_global_df=summary_global_df,
         pair_detector_df=pair_detector_df,
@@ -1660,9 +1803,16 @@ def main() -> None:
     # Validation checks requested in plan.
     assert len(run_df) == 108, f"Expected 108 correction rows, got {len(run_df)}"
     assert len(nohup_df) == 27, f"Expected 27 nohup logs, got {len(nohup_df)}"
+    assert len(baseline_df) == 216, f"Expected 216 baseline rows (108 naive + 108 random-K), got {len(baseline_df)}"
+    n_naive = (baseline_df["baseline_type"] == "naive_baseline").sum()
+    n_randomk = (baseline_df["baseline_type"] == "random_k").sum()
+    assert n_naive == 108, f"Expected 108 naive baseline rows, got {n_naive}"
+    assert n_randomk == 108, f"Expected 108 random-K baseline rows, got {n_randomk}"
     assert len(probe_best_df) == 216, f"Expected 216 probe summary rows, got {len(probe_best_df)}"
     assert int(nohup_df["all_tasks_finished"].sum()) == 27, "Not all nohup logs finished"
     assert set(run_df["total"].unique().tolist()) == {234}, "Unexpected total count values"
+    assert run_df["naive_acc_after"].notna().all(), "Missing naive baseline data after merge"
+    assert run_df["randomk_acc_after"].notna().all(), "Missing random-K baseline data after merge"
     for col in [
         "best_f1_mlp",
         "best_f1_logistic_seperately",
@@ -1677,6 +1827,8 @@ def main() -> None:
     for f in [
         "run_level_metrics.csv",
         "nohup_integrity.csv",
+        "baseline_comparison.csv",
+        "baseline_summary.csv",
         "summary_by_model_dataset_detector.csv",
         "global_detector_summary.csv",
         "pairwise_detector_tests.csv",

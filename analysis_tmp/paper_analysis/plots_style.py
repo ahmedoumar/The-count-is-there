@@ -36,11 +36,12 @@ def apply_plot_style() -> None:
 
 
 def savefig_both(fig: plt.Figure, out_dir: Path, stem: str, tight: bool = True) -> None:
-    """Save a figure in PDF format only."""
+    """Save a figure in both PDF and PNG formats."""
     out_dir.mkdir(parents=True, exist_ok=True)
     if tight:
         fig.tight_layout()
     fig.savefig(out_dir / f"{stem}.pdf")
+    fig.savefig(out_dir / f"{stem}.png")
 
 
 def close_fig(fig: Optional[plt.Figure]) -> None:

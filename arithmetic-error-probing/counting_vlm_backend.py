@@ -167,6 +167,225 @@ def build_internvl_pixel_values(image_path, input_size=448, max_num=12, device=N
     return pixel_values
 
 
+def _from_pretrained_with_dtype(auto_model_cls, model_id, dtype, **kwargs):
+    try:
+        return auto_model_cls.from_pretrained(model_id, dtype=dtype, **kwargs)
+    except TypeError as exc:
+        # transformers<5 used torch_dtype instead of dtype.
+        if "dtype" not in str(exc):
+            raise
+        return auto_model_cls.from_pretrained(model_id, torch_dtype=dtype, **kwargs)
+
+
+def _load_internvl_with_compatible_kwargs(auto_model_cls, model_id, dtype, load_kwargs):
+    kwargs = {k: v for k, v in load_kwargs.items() if v is not None}
+    try:
+        return _from_pretrained_with_dtype(auto_model_cls, model_id, dtype, **kwargs)
+    except TypeError as exc:
+        # Some InternVL remote-code revisions may not accept these optional args.
+        msg = str(exc)
+        fallback_kwargs = dict(kwargs)
+        removed_any = False
+        for key in ("attn_implementation", "use_flash_attn"):
+            if key in fallback_kwargs and f"'{key}'" in msg:
+                fallback_kwargs.pop(key)
+                removed_any = True
+        if not removed_any:
+            raise
+        return _from_pretrained_with_dtype(auto_model_cls, model_id, dtype, **fallback_kwargs)
+
+
+def _is_retryable_internvl_error(exc):
+    message = str(exc).lower()
+    return "meta tensor" in message or "all_tied_weights_keys" in message
+
+
+import contextlib
+
+
+@contextlib.contextmanager
+def _patch_tensor_item_for_meta():
+    """Temporarily monkey-patch torch.Tensor.item so that meta tensors
+    return a scalar 0 instead of raising.  InternVL2-4B's remote code
+    calls .item() during model __init__ which crashes when
+    low_cpu_mem_usage=True or device_map='auto' creates meta tensors."""
+    _original_item = torch.Tensor.item
+
+    def _safe_item(self):
+        if self.is_meta:
+            return 0
+        return _original_item(self)
+
+    torch.Tensor.item = _safe_item
+    try:
+        yield
+    finally:
+        torch.Tensor.item = _original_item
+
+
+@contextlib.contextmanager
+def _patch_tied_weights_keys():
+    """Ensure InternVL model instances have ``all_tied_weights_keys``.
+
+    transformers >= 5.0 accesses ``self.all_tied_weights_keys`` (a dict)
+    during ``from_pretrained``.  InternVL2-4B's remote ``InternVLChatModel``
+    overrides ``__init__`` without calling the newer ``PreTrainedModel.__init__``
+    that initialises this attribute, causing an ``AttributeError``.
+
+    We monkey-patch ``PreTrainedModel.__init__`` so that every new instance
+    gets ``all_tied_weights_keys = {}`` if the original init didn't set it.
+    """
+    try:
+        from transformers import PreTrainedModel
+    except ImportError:
+        yield
+        return
+
+    _original_init = PreTrainedModel.__init__
+
+    def _patched_init(self, *args, **kwargs):
+        _original_init(self, *args, **kwargs)
+        if not hasattr(self, "all_tied_weights_keys"):
+            self.all_tied_weights_keys = {}
+
+    PreTrainedModel.__init__ = _patched_init
+    try:
+        yield
+    finally:
+        PreTrainedModel.__init__ = _original_init
+
+
+def _ensure_dynamic_cache_seen_tokens():
+    """Add compatibility shims to ``DynamicCache`` for deprecated attributes.
+
+    transformers >= 5.0 removed several ``DynamicCache`` attributes that
+    InternVL2-4B's remote Phi3 code still references:
+    - ``seen_tokens``  → replaced by ``get_seq_length()``
+    - ``get_usable_length(new_seq_len, layer_idx)`` → removed
+    - ``get_max_length()`` → removed
+
+    We add permanent shims so the old remote code keeps working.
+    """
+    try:
+        from transformers import DynamicCache
+    except ImportError:
+        return
+
+    if not hasattr(DynamicCache, "seen_tokens"):
+        DynamicCache.seen_tokens = property(lambda self: self.get_seq_length())
+
+    if not hasattr(DynamicCache, "get_usable_length"):
+        def _get_usable_length(self, new_seq_length: int, layer_idx: int = 0) -> int:
+            return self.get_seq_length(layer_idx)
+        DynamicCache.get_usable_length = _get_usable_length
+
+    if not hasattr(DynamicCache, "get_max_length"):
+        DynamicCache.get_max_length = lambda self: None
+
+
+def _patch_internvl_phi3_for_transformers5(model):
+    """Patch InternVL2-4B's Phi3 language model for transformers >= 5.x.
+
+    transformers 5.x's ``generate()`` no longer calls ``prepare_inputs_for_generation``
+    from remote code.  Instead it uses ``_cache_dependant_input_preparation`` which may
+    pass ``input_ids`` with ``shape=(batch, 0)`` during cached generation steps.
+    The old Phi3 ``forward()`` method breaks because ``seq_length=0`` causes
+    ``position_ids.view(-1, 0)`` to fail with mismatching sizes.
+
+    This function:
+    1. Deletes the old ``prepare_inputs_for_generation`` (dead code in transformers 5.x).
+    2. Wraps ``Phi3ForCausalLM.forward`` to fix zero-length ``input_ids``.
+    """
+    language_model = getattr(model, "language_model", None)
+    if language_model is None:
+        return
+
+    cls_name = type(language_model).__name__
+    if "Phi3" not in cls_name:
+        return
+
+    # 1) Remove old prepare_inputs_for_generation so GenerationMixin's default is used
+    lm_cls = type(language_model)
+    if "prepare_inputs_for_generation" in lm_cls.__dict__:
+        delattr(lm_cls, "prepare_inputs_for_generation")
+
+    # 2) Wrap the CausalLM forward to fix zero-length input_ids
+    _original_causal_forward = lm_cls.forward
+
+    import functools
+
+    @functools.wraps(_original_causal_forward)
+    def _patched_causal_forward(self, input_ids=None, attention_mask=None,
+                                position_ids=None, past_key_values=None,
+                                inputs_embeds=None, labels=None, use_cache=None,
+                                output_attentions=None, output_hidden_states=None,
+                                return_dict=None, **kwargs):
+        # Extract cache_position (used by transformers 5.x) but don't pass it
+        # to the old Phi3 forward which doesn't accept it.
+        cache_position = kwargs.pop("cache_position", None)
+
+        # transformers 5.x may pass input_ids with shape (batch, 0) during cached gen
+        if input_ids is not None and input_ids.numel() == 0 and inputs_embeds is None:
+            if cache_position is not None:
+                batch_size = input_ids.shape[0]
+                device = input_ids.device
+                # Create a dummy single-token input; the KV cache has the real context.
+                # The token value doesn't matter much since cached KV states dominate.
+                input_ids = torch.zeros(batch_size, 1, dtype=torch.long, device=device)
+                if position_ids is not None and position_ids.numel() > 0:
+                    pass  # keep transformers 5.x position_ids
+                else:
+                    position_ids = cache_position.unsqueeze(0).expand(batch_size, -1)
+
+        return _original_causal_forward(
+            self, input_ids=input_ids, attention_mask=attention_mask,
+            position_ids=position_ids, past_key_values=past_key_values,
+            inputs_embeds=inputs_embeds, labels=labels, use_cache=use_cache,
+            output_attentions=output_attentions, output_hidden_states=output_hidden_states,
+            return_dict=return_dict,
+        )
+
+    lm_cls.forward = _patched_causal_forward
+
+    # 3) Patch the inner Phi3Model.forward to tolerate seq_length=0
+    inner_model = getattr(language_model, "model", None)
+    if inner_model is None:
+        return
+
+    inner_cls = type(inner_model)
+    _original_inner_forward = inner_cls.forward
+
+    @functools.wraps(_original_inner_forward)
+    def _patched_inner_forward(self, input_ids=None, attention_mask=None,
+                               position_ids=None, past_key_values=None,
+                               inputs_embeds=None, use_cache=None,
+                               output_attentions=None, output_hidden_states=None,
+                               return_dict=None, **kwargs):
+        # Strip cache_position — the old Phi3Model.forward doesn't accept it
+        cache_position = kwargs.pop("cache_position", None)
+
+        # Fix: when input_ids has shape (batch, 0), create a minimal 1-token input
+        if input_ids is not None and input_ids.shape[-1] == 0:
+            if past_key_values is not None:
+                batch_size = input_ids.shape[0]
+                device = input_ids.device
+                input_ids = torch.zeros(batch_size, 1, dtype=torch.long, device=device)
+                if position_ids is not None and position_ids.numel() > 0:
+                    pass
+                elif cache_position is not None:
+                    position_ids = cache_position.unsqueeze(0).expand(batch_size, -1)
+
+        return _original_inner_forward(
+            self, input_ids=input_ids, attention_mask=attention_mask,
+            position_ids=position_ids, past_key_values=past_key_values,
+            inputs_embeds=inputs_embeds, use_cache=use_cache,
+            output_attentions=output_attentions, output_hidden_states=output_hidden_states,
+            return_dict=return_dict,
+        )
+
+    inner_cls.forward = _patched_inner_forward
+
+
 def load_internvl_model_and_tokenizer(model_id):
     from transformers import AutoModel, AutoTokenizer
 
@@ -179,14 +398,52 @@ def load_internvl_model_and_tokenizer(model_id):
     if "OpenGVLab/InternVL2-4B" in model_id:
         revision = os.environ.get("INTERNVL2_4B_REVISION", INTERNVL2_4B_GENERATE_FIX_REVISION)
 
-    model = AutoModel.from_pretrained(
-        model_id,
-        torch_dtype=dtype,
-        trust_remote_code=True,
-        low_cpu_mem_usage=True,
-        device_map="auto" if has_cuda else None,
-        revision=revision,
-    )
+    base_load_kwargs = {
+        "trust_remote_code": True,
+        "low_cpu_mem_usage": True,
+        "device_map": "auto" if has_cuda else None,
+        "revision": revision,
+        # Avoid flash-attention window-size incompatibilities for InternVL.
+        "attn_implementation": "eager",
+        "use_flash_attn": False,
+    }
+
+    load_attempts = [base_load_kwargs]
+    load_attempts.append({**base_load_kwargs, "low_cpu_mem_usage": False})
+    if has_cuda:
+        load_attempts.append(
+            {
+                **base_load_kwargs,
+                "low_cpu_mem_usage": False,
+                "device_map": None,
+            }
+        )
+
+    model = None
+    last_exc = None
+    for attempt_idx, attempt_kwargs in enumerate(load_attempts):
+        try:
+            if attempt_idx > 0:
+                print(
+                    "Retrying InternVL load with conservative settings "
+                    f"(attempt {attempt_idx + 1}/{len(load_attempts)})."
+                )
+            with _patch_tensor_item_for_meta(), _patch_tied_weights_keys():
+                model = _load_internvl_with_compatible_kwargs(
+                    AutoModel,
+                    model_id,
+                    dtype,
+                    attempt_kwargs,
+                )
+            break
+        except Exception as exc:
+            last_exc = exc
+            if not _is_retryable_internvl_error(exc):
+                raise
+
+    if model is None:
+        raise last_exc
+
     model.eval()
     tokenizer = AutoTokenizer.from_pretrained(
         model_id,
@@ -195,6 +452,13 @@ def load_internvl_model_and_tokenizer(model_id):
         revision=revision,
     )
     ensure_language_model_generate(model)
+    _ensure_dynamic_cache_seen_tokens()
+    _patch_internvl_phi3_for_transformers5(model)
+
+    # Suppress noisy logging error from transformers' AttentionMaskConverter
+    # deprecation warning (bug: logger.warning_once(msg, FutureWarning) with bad formatting).
+    import logging
+    logging.getLogger("transformers.modeling_attn_mask_utils").setLevel(logging.ERROR)
     return model, tokenizer
 
 

@@ -1,0 +1,6 @@
+.vis_arith_proj/
+__pycache__/
+*.pyc
+*.pt
+*.json
+*.ipynb

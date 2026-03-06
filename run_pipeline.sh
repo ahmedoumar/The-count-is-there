@@ -89,18 +89,20 @@ python3 -u train/train_probes_on_counting.py --probe_type 7 --model_name "$MODEL
 
 
 # --- Self Correction ---
-echo -e "\n[3/3] Running Self-Correction..."
+# --all runs detector-guided + naive + random-K in one model load per detector type.
+echo -e "\n[3/3] Running Self-Correction (detector-guided + naive + random-K baselines)..."
 
-echo "-> Self-Correction (MLP Detector Results)"
-python3 -u self_correction/self_correction_counting.py --results_file "$OUTPUT_DIR/error_detector_detailed_results_mlp_${DATASET_NAME}_${MODEL_NAME}.json" --message_type -1 --model_id "$MODEL_ID" --data_dir "data/$DATASET_NAME" --seed "$SEED" --output_dir "$OUTPUT_DIR" || echo "Self-Correction (MLP) failed, continuing..."
+echo "-> All modes (MLP Detector)"
+python3 -u self_correction/self_correction_counting.py --results_file "$OUTPUT_DIR/error_detector_detailed_results_mlp_${DATASET_NAME}_${MODEL_NAME}.json" --all --message_type -1 --model_id "$MODEL_ID" --data_dir "data/$DATASET_NAME" --seed "$SEED" --output_dir "$OUTPUT_DIR" || echo "Self-Correction (MLP, all modes) failed, continuing..."
 
-echo "-> Self-Correction (Circular Detector Results)"
-python3 -u self_correction/self_correction_counting.py --results_file "$OUTPUT_DIR/error_detector_detailed_results_circular_seperately_${DATASET_NAME}_${MODEL_NAME}.json" --message_type -1 --model_id "$MODEL_ID" --data_dir "data/$DATASET_NAME" --seed "$SEED" --output_dir "$OUTPUT_DIR" || echo "Self-Correction (Circular) failed, continuing..."
+echo "-> All modes (Circular Separately Detector)"
+python3 -u self_correction/self_correction_counting.py --results_file "$OUTPUT_DIR/error_detector_detailed_results_circular_seperately_${DATASET_NAME}_${MODEL_NAME}.json" --all --message_type -1 --model_id "$MODEL_ID" --data_dir "data/$DATASET_NAME" --seed "$SEED" --output_dir "$OUTPUT_DIR" || echo "Self-Correction (Circular, all modes) failed, continuing..."
 
-echo "-> Self-Correction (Logistic Detector Results)"
-python3 -u self_correction/self_correction_counting.py --results_file "$OUTPUT_DIR/error_detector_detailed_results_logistic_seperately_${DATASET_NAME}_${MODEL_NAME}.json" --message_type -1 --model_id "$MODEL_ID" --data_dir "data/$DATASET_NAME" --seed "$SEED" --output_dir "$OUTPUT_DIR" || echo "Self-Correction (Logistic) failed, continuing..."
+echo "-> All modes (Logistic Detector)"
+python3 -u self_correction/self_correction_counting.py --results_file "$OUTPUT_DIR/error_detector_detailed_results_logistic_seperately_${DATASET_NAME}_${MODEL_NAME}.json" --all --message_type -1 --model_id "$MODEL_ID" --data_dir "data/$DATASET_NAME" --seed "$SEED" --output_dir "$OUTPUT_DIR" || echo "Self-Correction (Logistic, all modes) failed, continuing..."
 
-echo "-> Self-Correction (Circular Jointly Results)"
-python3 -u self_correction/self_correction_counting.py --results_file "$OUTPUT_DIR/error_detector_detailed_results_circular_jointly_${DATASET_NAME}_${MODEL_NAME}.json" --message_type -1 --model_id "$MODEL_ID" --data_dir "data/$DATASET_NAME" --seed "$SEED" --output_dir "$OUTPUT_DIR" || echo "Self-Correction (Circular Jointly) failed, continuing..."
+echo "-> All modes (Circular Jointly Detector)"
+python3 -u self_correction/self_correction_counting.py --results_file "$OUTPUT_DIR/error_detector_detailed_results_circular_jointly_${DATASET_NAME}_${MODEL_NAME}.json" --all --message_type -1 --model_id "$MODEL_ID" --data_dir "data/$DATASET_NAME" --seed "$SEED" --output_dir "$OUTPUT_DIR" || echo "Self-Correction (Circular Jointly, all modes) failed, continuing..."
 
 echo -e "\nAll tasks finished."
+

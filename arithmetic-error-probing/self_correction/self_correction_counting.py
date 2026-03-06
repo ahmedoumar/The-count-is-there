@@ -72,6 +72,11 @@ except ImportError:
 SYSTEM_PROMPT = "You are a helpful assistant. Output only the final count in the format {count}."
 BASE_QUESTION = "How many object(s) are in this image? Answer:"
 
+WORD_TO_INT = {
+    'zero': 0, 'one': 1, 'two': 2, 'three': 3, 'four': 4,
+    'five': 5, 'six': 6, 'seven': 7, 'eight': 8, 'nine': 9, 'ten': 10,
+}
+
 
 def process_vision_info_fallback(messages):
     images = []
@@ -92,12 +97,19 @@ def process_vision_info_fallback(messages):
 def parse_response(response):
     if not isinstance(response, str):
         return 0
+    # Step 1: preferred format {N}
     match = re.search(r"\{(\d+)\}", response)
     if match:
         return int(match.group(1))
+    # Step 2: any digit sequence (take last occurrence)
     numbers = re.findall(r"\d+", response)
     if numbers:
         return int(numbers[-1])
+    # Step 3: spelled-out number word (e.g. "four objects")
+    lower = response.lower()
+    for word, val in WORD_TO_INT.items():
+        if re.search(rf"\b{word}\b", lower):
+            return val
     return 0
 
 
@@ -155,6 +167,7 @@ def generate_qwen_response(model, processor, messages, max_new_tokens=512):
             add_generation_prompt=True,
             return_tensors="pt",
             return_dict=True,
+            enable_thinking=False,  # disable reasoning tokens for reproducibility
         )
     else:
         text = processor.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
@@ -176,7 +189,12 @@ def generate_qwen_response(model, processor, messages, max_new_tokens=512):
     inputs = inputs.to(model_device)
 
     with torch.no_grad():
-        generated_ids = model.generate(**inputs, max_new_tokens=max_new_tokens, do_sample=False)
+        generated_ids = model.generate(
+            **inputs,
+            max_new_tokens=max_new_tokens,
+            do_sample=False,
+            num_beams=1,  # greedy decoding
+        )
     generated_ids_trimmed = [
         out_ids[len(in_ids) :] for in_ids, out_ids in zip(inputs.input_ids, generated_ids)
     ]
@@ -321,6 +339,7 @@ def evaluate_detector_guided_correction(
     results_file_path,
     message_type_arg,
     output_dir_arg="",
+    config=None,
 ):
     correction_messages = create_correction_messages()
 
@@ -343,6 +362,7 @@ def evaluate_detector_guided_correction(
     total_samples = count_tp + count_fp + count_tn + count_fn
 
     accuracy_before = (count_tn + count_fp) / total_samples if total_samples > 0 else 0
+    all_metrics = {}  # keyed by msg_type, returned for --all mode
 
     for msg_type, msg_content in messages_to_run.items():
         print(f"\n=== Running Experiment for Message Type: {msg_type} ===")
@@ -376,6 +396,7 @@ def evaluate_detector_guided_correction(
         preserved_fp = fp_results["corrected"]
         corrected_tp = tp_results["corrected"]
         accuracy_after = (count_tn + preserved_fp + corrected_tp) / total_samples if total_samples > 0 else 0
+        delta_accuracy = accuracy_after - accuracy_before
 
         output_filename = f"self_correction_results__msg_{msg_type}__source_{input_stem}.json"
         output_path = os.path.join(base_dir, output_filename) if base_dir else output_filename
@@ -393,11 +414,14 @@ def evaluate_detector_guided_correction(
             "metrics": {
                 "accuracy_before": accuracy_before,
                 "accuracy_after": accuracy_after,
+                "delta_accuracy": delta_accuracy,
                 "tp_correction_rate": tp_results["correction_rate"],
                 "fp_preservation_rate": fp_results["correction_rate"],
+                "intervention_rate": (count_tp + count_fp) / total_samples if total_samples > 0 else 0,
             },
             "true_positives_correction": tp_results["details"],
             "false_positives_correction": fp_results["details"],
+            "config": config,
         }
 
         with open(output_path, "w") as f:
@@ -420,11 +444,282 @@ def evaluate_detector_guided_correction(
                 f"- **Accuracy After Intervention**: {accuracy_after:.2%} "
                 f"({count_tn + preserved_fp + corrected_tp}/{total_samples})\n"
             )
+            f.write(f"  - ΔAccuracy: {delta_accuracy:+.2%}\n")
             f.write(f"  - Base Correct (TN): {count_tn}\n")
             f.write(f"  - Preserved False Alarms: {preserved_fp}/{count_fp}\n")
             f.write(f"  - Corrected Errors: {corrected_tp}/{count_tp}\n")
+            f.write(f"  - Intervention Rate: {(count_tp + count_fp) / total_samples:.1%} ({count_tp + count_fp}/{total_samples})\n")
 
         print(f"Analysis report updated at {report_path}")
+
+        # Stdout summary — mirrors naive/random-K format for easy log comparison
+        print(f"\n--- Detector-Guided Results ({msg_type}) ---")
+        print(f"Intervention rate: {count_tp + count_fp}/{total_samples} "
+              f"({(count_tp + count_fp) / total_samples:.1%}) | TP={count_tp} FP={count_fp}")
+        print(f"Accuracy before:   {accuracy_before:.2%} ({count_tn + count_fp}/{total_samples})")
+        print(f"Accuracy after:    {accuracy_after:.2%} ({count_tn + preserved_fp + corrected_tp}/{total_samples})")
+        print(f"ΔAccuracy:         {delta_accuracy:+.2%}")
+        print(f"  TP correction rate:     {tp_results['correction_rate']:.2%} ({corrected_tp}/{count_tp})")
+        print(f"  FP preservation rate:   {fp_results['correction_rate']:.2%} ({preserved_fp}/{count_fp})")
+
+        all_metrics[msg_type] = {
+            "accuracy_before": accuracy_before,
+            "accuracy_after": accuracy_after,
+            "delta_accuracy": delta_accuracy,
+            "tp_correction_rate": tp_results["correction_rate"],
+            "fp_preservation_rate": fp_results["correction_rate"],
+            "intervention_count": count_tp + count_fp,
+            "total_samples": total_samples,
+            "report_path": report_path,
+        }
+
+    return all_metrics
+
+
+def evaluate_naive_correction(
+    model,
+    io_obj,
+    model_family,
+    all_items,
+    id_to_image,
+    results_file_path,
+    message_type_arg,
+    output_dir_arg="",
+    config=None,
+):
+    """Naive self-correction baseline: re-prompt EVERY sample, no detector."""
+    correction_messages = create_correction_messages()
+
+    if message_type_arg == "-1":
+        messages_to_run = correction_messages
+    else:
+        msg = correction_messages.get(message_type_arg, correction_messages.get("custom", "custom"))
+        messages_to_run = {message_type_arg: msg}
+
+    base_dir = output_dir_arg if output_dir_arg else os.path.dirname(results_file_path)
+    if base_dir:
+        os.makedirs(base_dir, exist_ok=True)
+
+    # Split by ground truth for analysis
+    originally_wrong = [item for item in all_items if item["true_error"] == 1]
+    originally_correct = [item for item in all_items if item["true_error"] == 0]
+    total_samples = len(all_items)
+
+    accuracy_before = len(originally_correct) / total_samples if total_samples > 0 else 0
+    naive_metrics = {}  # keyed by msg_type, returned for --all mode
+
+    for msg_type, msg_content in messages_to_run.items():
+        print(f"\n=== Naive Baseline: Running for Message Type: {msg_type} ===")
+        print(f"Re-prompting ALL {total_samples} samples (no detector)")
+
+        print("\n--- Re-prompting originally WRONG samples ---")
+        wrong_results = evaluate_vision_correction(
+            model, io_obj, model_family, originally_wrong,
+            msg_type, msg_content, id_to_image,
+        )
+
+        print("\n--- Re-prompting originally CORRECT samples ---")
+        correct_results = evaluate_vision_correction(
+            model, io_obj, model_family, originally_correct,
+            msg_type, msg_content, id_to_image,
+        )
+
+        corrected_wrong = wrong_results["corrected"]
+        preserved_correct = correct_results["corrected"]
+        flipped_correct = len(originally_correct) - preserved_correct
+        still_wrong = len(originally_wrong) - corrected_wrong
+
+        accuracy_after = (corrected_wrong + preserved_correct) / total_samples if total_samples > 0 else 0
+
+        print(f"\n--- Naive Baseline Results ({msg_type}) ---")
+        print(f"Accuracy before: {accuracy_before:.2%} ({len(originally_correct)}/{total_samples})")
+        print(f"Accuracy after:  {accuracy_after:.2%} ({corrected_wrong + preserved_correct}/{total_samples})")
+        print(f"  Corrected wrong answers: {corrected_wrong}/{len(originally_wrong)}")
+        print(f"  Preserved correct answers: {preserved_correct}/{len(originally_correct)}")
+        print(f"  Flipped correct→wrong: {flipped_correct}/{len(originally_correct)}")
+        print(f"  Still wrong after re-prompt: {still_wrong}/{len(originally_wrong)}")
+
+        # Save with compatible schema.
+        # Include a slug from the source results file so that naive runs for different
+        # model/dataset combinations don't overwrite each other inside the same seed dir.
+        input_stem = os.path.splitext(os.path.basename(results_file_path))[0]
+        output_filename = f"self_correction_results__msg_{msg_type}__source_naive_baseline_{input_stem}.json"
+        output_path = os.path.join(base_dir, output_filename) if base_dir else output_filename
+
+        save_data = {
+            "message_type": msg_type,
+            "source_file": f"naive_baseline_{input_stem}",
+            "baseline_type": "naive",
+            "counts": {
+                "originally_wrong": len(originally_wrong),
+                "originally_correct": len(originally_correct),
+                "total": total_samples,
+            },
+            "metrics": {
+                "accuracy_before": accuracy_before,
+                "accuracy_after": accuracy_after,
+                "wrong_correction_rate": wrong_results["correction_rate"],
+                "correct_preservation_rate": correct_results["correction_rate"],
+                "correct_flip_rate": flipped_correct / len(originally_correct) if originally_correct else 0,
+            },
+            "originally_wrong_correction": wrong_results["details"],
+            "originally_correct_correction": correct_results["details"],
+            "config": config,
+        }
+
+        with open(output_path, "w") as f:
+            json.dump(save_data, f, indent=2)
+        print(f"Saved naive baseline results to {output_path}")
+
+        naive_metrics[msg_type] = {
+            "accuracy_before": accuracy_before,
+            "accuracy_after": accuracy_after,
+            "delta_accuracy": accuracy_after - accuracy_before,
+            "wrong_correction_rate": wrong_results["correction_rate"],
+            "correct_preservation_rate": correct_results["correction_rate"],
+            "intervention_count": total_samples,
+            "total_samples": total_samples,
+        }
+
+    return naive_metrics
+
+
+def evaluate_random_k_correction(
+    model,
+    io_obj,
+    model_family,
+    all_items,
+    k,
+    id_to_image,
+    results_file_path,
+    message_type_arg,
+    output_dir_arg="",
+    seed=42,
+    config=None,
+):
+    """Random-K baseline: re-prompt exactly K randomly-chosen samples.
+
+    K should be set to the detector's intervention count (len(tp) + len(fp))
+    so this baseline is budget-matched to the detector-guided approach.
+    Items are chosen with a fixed seed for reproducibility.
+    """
+    correction_messages = create_correction_messages()
+
+    if message_type_arg == "-1":
+        messages_to_run = correction_messages
+    else:
+        msg = correction_messages.get(message_type_arg, correction_messages.get("custom", "custom"))
+        messages_to_run = {message_type_arg: msg}
+
+    base_dir = output_dir_arg if output_dir_arg else os.path.dirname(results_file_path)
+    if base_dir:
+        os.makedirs(base_dir, exist_ok=True)
+
+    total_samples = len(all_items)
+    k = min(k, total_samples)  # clamp so we never ask for more than available
+
+    # Reproducible random selection — use a separate RNG seeded from args.seed so
+    # the global random state (used elsewhere) is not disturbed.
+    rng = random.Random(seed)
+    intervened_ids = set(item["id"] for item in rng.sample(all_items, k))
+
+    intervened = [item for item in all_items if item["id"] in intervened_ids]
+    not_intervened = [item for item in all_items if item["id"] not in intervened_ids]
+
+    # Ground-truth split of the intervened set
+    intervened_wrong = [item for item in intervened if item["true_error"] == 1]
+    intervened_correct = [item for item in intervened if item["true_error"] == 0]
+
+    # Accuracy before is computed over the whole test set
+    originally_correct_count = sum(1 for item in all_items if item["true_error"] == 0)
+    accuracy_before = originally_correct_count / total_samples if total_samples > 0 else 0
+
+    input_stem = os.path.splitext(os.path.basename(results_file_path))[0]
+    rk_metrics = {}  # keyed by msg_type, returned for --all mode
+
+    for msg_type, msg_content in messages_to_run.items():
+        print(f"\n=== Random-K Baseline: Running for Message Type: {msg_type} ===")
+        print(f"Re-prompting {k}/{total_samples} randomly selected samples (budget-matched)")
+        print(f"  Of those: {len(intervened_wrong)} truly wrong, {len(intervened_correct)} truly correct")
+
+        print("\n--- Re-prompting randomly-selected WRONG samples ---")
+        wrong_results = evaluate_vision_correction(
+            model, io_obj, model_family, intervened_wrong,
+            msg_type, msg_content, id_to_image,
+        )
+
+        print("\n--- Re-prompting randomly-selected CORRECT samples ---")
+        correct_results = evaluate_vision_correction(
+            model, io_obj, model_family, intervened_correct,
+            msg_type, msg_content, id_to_image,
+        )
+
+        corrected_wrong = wrong_results["corrected"]
+        preserved_correct = correct_results["corrected"]
+        flipped_correct = len(intervened_correct) - preserved_correct
+
+        # Samples not intervened keep their original correctness label
+        not_intervened_correct = sum(1 for item in not_intervened if item["true_error"] == 0)
+
+        accuracy_after = (
+            corrected_wrong + preserved_correct + not_intervened_correct
+        ) / total_samples if total_samples > 0 else 0
+
+        print(f"\n--- Random-K Baseline Results ({msg_type}) ---")
+        print(f"Budget K: {k} / {total_samples} ({k / total_samples:.1%} intervention rate)")
+        print(f"Accuracy before: {accuracy_before:.2%} ({originally_correct_count}/{total_samples})")
+        print(f"Accuracy after:  {accuracy_after:.2%}")
+        print(f"  Corrected wrong (of intervened):  {corrected_wrong}/{len(intervened_wrong)}")
+        print(f"  Preserved correct (of intervened): {preserved_correct}/{len(intervened_correct)}")
+        print(f"  Flipped correct→wrong:            {flipped_correct}/{len(intervened_correct)}")
+        print(f"  Not intervened (kept original):   {len(not_intervened)} samples")
+
+        output_filename = f"self_correction_results__msg_{msg_type}__source_random_k_{input_stem}.json"
+        output_path = os.path.join(base_dir, output_filename) if base_dir else output_filename
+
+        save_data = {
+            "message_type": msg_type,
+            "source_file": f"random_k_{input_stem}",
+            "baseline_type": "random_k",
+            "k": k,
+            "intervention_rate": k / total_samples if total_samples > 0 else 0,
+            "random_seed": seed,
+            "counts": {
+                "total": total_samples,
+                "intervened": k,
+                "not_intervened": total_samples - k,
+                "intervened_wrong": len(intervened_wrong),
+                "intervened_correct": len(intervened_correct),
+            },
+            "metrics": {
+                "accuracy_before": accuracy_before,
+                "accuracy_after": accuracy_after,
+                "delta_accuracy": accuracy_after - accuracy_before,
+                "wrong_correction_rate": wrong_results["correction_rate"],
+                "correct_preservation_rate": correct_results["correction_rate"],
+                "correct_flip_rate": flipped_correct / len(intervened_correct) if intervened_correct else 0,
+            },
+            "intervened_wrong_correction": wrong_results["details"],
+            "intervened_correct_correction": correct_results["details"],
+            "config": config,
+        }
+
+        with open(output_path, "w") as f:
+            json.dump(save_data, f, indent=2)
+        print(f"Saved Random-K baseline results to {output_path}")
+
+        rk_metrics[msg_type] = {
+            "accuracy_before": accuracy_before,
+            "accuracy_after": accuracy_after,
+            "delta_accuracy": accuracy_after - accuracy_before,
+            "wrong_correction_rate": wrong_results["correction_rate"],
+            "correct_preservation_rate": correct_results["correction_rate"],
+            "intervention_count": k,
+            "total_samples": total_samples,
+            "intervention_rate": k / total_samples if total_samples > 0 else 0,
+        }
+
+    return rk_metrics
 
 
 def main():
@@ -455,6 +750,30 @@ def main():
         help="HuggingFace model ID",
     )
     parser.add_argument("--seed", type=int, default=42, help="Random seed")
+    parser.add_argument(
+        "--naive",
+        action="store_true",
+        help="Naive baseline: re-prompt ALL samples regardless of detector predictions",
+    )
+    parser.add_argument(
+        "--random_k",
+        action="store_true",
+        help=(
+            "Random-K baseline: re-prompt exactly K randomly-chosen samples, where K is "
+            "derived from the detector's intervention count (TP+FP). "
+            "Budget-matched comparison to detector-guided correction."
+        ),
+    )
+    parser.add_argument(
+        "--all",
+        action="store_true",
+        dest="run_all",
+        help=(
+            "Run ALL correction modes in sequence under a single model load: "
+            "(1) detector-guided, (2) naive always-reprompt, (3) random-K budget-matched. "
+            "Equivalent to passing -1 in run_pipeline.sh."
+        ),
+    )
     args = parser.parse_args()
 
     random.seed(args.seed)
@@ -505,21 +824,158 @@ def main():
         if image_path:
             id_to_image[item["id"]] = image_path
 
-    tp_items, fp_items, tn_items, fn_items = categorize_results(results)
+    if args.run_all:
+        # ── Full suite: one model load, all three modes ───────────────────────
+        print("\n*** ALL MODES: detector-guided → naive → random-K ***")
+        tp_items, fp_items, tn_items, fn_items = categorize_results(results)
+        k = len(tp_items) + len(fp_items)
 
-    evaluate_detector_guided_correction(
-        model=model,
-        io_obj=io_obj,
-        model_family=model_family,
-        tp_items=tp_items,
-        fp_items=fp_items,
-        tn_items=tn_items,
-        fn_items=fn_items,
-        id_to_image=id_to_image,
-        results_file_path=args.results_file,
-        message_type_arg=args.message_type,
-        output_dir_arg=args.output_dir,
-    )
+        print("\n[1/3] Detector-Guided Correction")
+        guided_metrics = evaluate_detector_guided_correction(
+            model=model,
+            io_obj=io_obj,
+            model_family=model_family,
+            tp_items=tp_items,
+            fp_items=fp_items,
+            tn_items=tn_items,
+            fn_items=fn_items,
+            id_to_image=id_to_image,
+            results_file_path=args.results_file,
+            message_type_arg=args.message_type,
+            output_dir_arg=args.output_dir,
+            config=vars(args),
+        )
+
+        print("\n[2/3] Naive Baseline (Always Re-prompt)")
+        naive_metrics = evaluate_naive_correction(
+            model=model,
+            io_obj=io_obj,
+            model_family=model_family,
+            all_items=results,
+            id_to_image=id_to_image,
+            results_file_path=args.results_file,
+            message_type_arg=args.message_type,
+            output_dir_arg=args.output_dir,
+            config=vars(args),
+        )
+
+        print(f"\n[3/3] Random-K Baseline (K={k}, budget-matched)")
+        rk_metrics = evaluate_random_k_correction(
+            model=model,
+            io_obj=io_obj,
+            model_family=model_family,
+            all_items=results,
+            k=k,
+            id_to_image=id_to_image,
+            results_file_path=args.results_file,
+            message_type_arg=args.message_type,
+            output_dir_arg=args.output_dir,
+            seed=args.seed,
+            config=vars(args),
+        )
+
+        # ── Write unified baseline comparison to each message-type report ────
+        for msg_type in guided_metrics:
+            gm = guided_metrics.get(msg_type, {})
+            nm = naive_metrics.get(msg_type, {})
+            rm = rk_metrics.get(msg_type, {})
+            report_path = gm.get("report_path")
+            if not report_path:
+                continue
+            with open(report_path, "a") as f:
+                f.write("\n\n---\n\n## Baseline Comparison\n\n")
+                f.write("> All three methods compared head-to-head for message type `"
+                        f"{msg_type}`. Guided and Random-K share the same intervention "
+                        f"budget ({gm.get('intervention_count', '?')}/{gm.get('total_samples', '?')} samples).\n\n")
+                f.write("| Method | Acc Before | Acc After | ΔAcc | Intervention Rate |\n")
+                f.write("|---|---|---|---|---|\n")
+                f.write(
+                    f"| **Detector-Guided** "
+                    f"| {gm.get('accuracy_before', 0):.2%} "
+                    f"| {gm.get('accuracy_after', 0):.2%} "
+                    f"| {gm.get('delta_accuracy', 0):+.2%} "
+                    f"| {gm.get('intervention_count', 0)}/{gm.get('total_samples', 0)} "
+                    f"({gm.get('intervention_count', 0) / gm.get('total_samples', 1):.1%}) |\n"
+                )
+                f.write(
+                    f"| Random-K (budget-matched) "
+                    f"| {rm.get('accuracy_before', 0):.2%} "
+                    f"| {rm.get('accuracy_after', 0):.2%} "
+                    f"| {rm.get('delta_accuracy', 0):+.2%} "
+                    f"| {rm.get('intervention_count', 0)}/{rm.get('total_samples', 0)} "
+                    f"({rm.get('intervention_rate', 0):.1%}) |\n"
+                )
+                f.write(
+                    f"| Naive (always re-prompt) "
+                    f"| {nm.get('accuracy_before', 0):.2%} "
+                    f"| {nm.get('accuracy_after', 0):.2%} "
+                    f"| {nm.get('delta_accuracy', 0):+.2%} "
+                    f"| {nm.get('total_samples', 0)}/{nm.get('total_samples', 0)} (100.0%) |\n"
+                )
+                f.write("\n### Additional Metrics\n\n")
+                f.write("| Metric | Detector-Guided | Random-K | Naive |\n")
+                f.write("|---|---|---|---|\n")
+                f.write(
+                    f"| TP / Wrong correction rate "
+                    f"| {gm.get('tp_correction_rate', 0):.2%} "
+                    f"| {rm.get('wrong_correction_rate', 0):.2%} "
+                    f"| {nm.get('wrong_correction_rate', 0):.2%} |\n"
+                )
+                f.write(
+                    f"| FP / Correct preservation rate "
+                    f"| {gm.get('fp_preservation_rate', 0):.2%} "
+                    f"| {rm.get('correct_preservation_rate', 0):.2%} "
+                    f"| {nm.get('correct_preservation_rate', 0):.2%} |\n"
+                )
+            print(f"Baseline comparison appended to {report_path}")
+
+    elif args.naive:
+        print("\n*** NAIVE BASELINE MODE: Re-prompting ALL samples ***")
+        evaluate_naive_correction(
+            model=model,
+            io_obj=io_obj,
+            model_family=model_family,
+            all_items=results,
+            id_to_image=id_to_image,
+            results_file_path=args.results_file,
+            message_type_arg=args.message_type,
+            output_dir_arg=args.output_dir,
+            config=vars(args),
+        )
+    elif args.random_k:
+        tp_items, fp_items, tn_items, fn_items = categorize_results(results)
+        k = len(tp_items) + len(fp_items)
+        print(f"\n*** RANDOM-K BASELINE MODE: Re-prompting {k} randomly-chosen samples ***")
+        evaluate_random_k_correction(
+            model=model,
+            io_obj=io_obj,
+            model_family=model_family,
+            all_items=results,
+            k=k,
+            id_to_image=id_to_image,
+            results_file_path=args.results_file,
+            message_type_arg=args.message_type,
+            output_dir_arg=args.output_dir,
+            seed=args.seed,
+            config=vars(args),
+        )
+    else:
+        tp_items, fp_items, tn_items, fn_items = categorize_results(results)
+
+        evaluate_detector_guided_correction(
+            model=model,
+            io_obj=io_obj,
+            model_family=model_family,
+            tp_items=tp_items,
+            fp_items=fp_items,
+            tn_items=tn_items,
+            fn_items=fn_items,
+            id_to_image=id_to_image,
+            results_file_path=args.results_file,
+            message_type_arg=args.message_type,
+            output_dir_arg=args.output_dir,
+            config=vars(args),
+        )
 
 
 if __name__ == "__main__":

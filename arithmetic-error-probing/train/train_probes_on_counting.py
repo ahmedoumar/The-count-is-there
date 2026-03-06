@@ -6,6 +6,7 @@ import argparse
 import numpy as np
 from tqdm import tqdm
 from sklearn.model_selection import train_test_split
+from sklearn.metrics import precision_recall_fscore_support
 from utils import seed_everything
 from counting_vlm_backend import normalize_model_tag
 from model import (
@@ -31,18 +32,33 @@ def unique_in_order(values):
         out.append(value)
     return out
 
+WORD_TO_INT = {
+    'zero': 0, 'one': 1, 'two': 2, 'three': 3, 'four': 4,
+    'five': 5, 'six': 6, 'seven': 7, 'eight': 8, 'nine': 9, 'ten': 10,
+}
+
 def parse_response(response):
     # Handle non-string inputs
     if not isinstance(response, str):
-        return 0 # Fallback
-        
+        return 0  # Fallback
+
+    # Step 1: preferred format {N}
     match = re.search(r'\{(\d+)\}', response)
-    if match: return int(match.group(1))
-    
+    if match:
+        return int(match.group(1))
+
+    # Step 2: any digit sequence (take last occurrence)
     numbers = re.findall(r'\d+', response)
-    if numbers: return int(numbers[-1])
-    
-    return 0 
+    if numbers:
+        return int(numbers[-1])
+
+    # Step 3: spelled-out number word (e.g. "four objects")
+    lower = response.lower()
+    for word, val in WORD_TO_INT.items():
+        if re.search(rf'\b{word}\b', lower):
+            return val
+
+    return 0
 
 def prepare_data_for_layer(id_to_hidden, layer_idx, metadata, value_func, device="cuda"):
     """
@@ -126,6 +142,27 @@ def move_probe_to_device(probe, device):
     if isinstance(probe, list):
         return [p.to(device) for p in probe]
     return probe.to(device)
+
+
+def get_probe_predictions(probe, X, arch):
+    """Extract predictions from a probe for computing classification metrics."""
+    probe.eval()
+    with torch.no_grad():
+        if arch == "linear":
+            y_pred = probe(X).long()
+        elif arch == "mlp":
+            _, y_pred_idx = torch.max(probe(X), 1)
+            # MLP/logistic use 0-indexed classes, map back to 1-9
+            y_pred = y_pred_idx + 1
+        elif arch == "logistic":
+            outputs = probe(X)
+            _, y_pred_idx = torch.max(outputs, 1)
+            y_pred = y_pred_idx + 1
+        elif arch == "circular":
+            y_pred = torch.round(probe.forward_digit(X)) % 10
+        else:
+            return None
+    return y_pred.cpu().numpy()
 
 def evaluate_detector_detailed(model, id_to_hidden, layer_idx, metadata, detector_type, device="cuda"):
     """
@@ -290,6 +327,12 @@ def main():
     # Base output folder
     base_folder = args.output_dir
     os.makedirs(base_folder, exist_ok=True)
+
+    # Save run config for reproducibility
+    config_path = os.path.join(base_folder, f"run_config_{data_name}_{args.model_name}.json")
+    with open(config_path, "w") as f:
+        json.dump(vars(args), f, indent=2)
+    print(f"Saved run config to {config_path}")
     
     if activation_path is None:
         print("Activation file not found. Checked paths:")
@@ -480,8 +523,18 @@ def main():
                 probe_model = train_fn(X_train, Y_train)
                 acc = test_fn(X_test, Y_test, probe_model)
                 
+                # Compute precision, recall, F1 (macro-averaged)
+                y_pred = get_probe_predictions(probe_model, X_test, arch)
+                y_true = Y_test.long().cpu().numpy()
+                if y_pred is not None:
+                    prec, rec, f1, _ = precision_recall_fscore_support(
+                        y_true, y_pred, average="macro", zero_division=0
+                    )
+                else:
+                    prec, rec, f1 = 0.0, 0.0, 0.0
+                
                 accuracy_results[arch][task_name].append(float(acc))
-                print("Accuracy for layer", layer_idx, "is", acc)
+                print(f"Layer {layer_idx}: acc={acc:.4f}  prec={prec:.4f}  rec={rec:.4f}  f1={f1:.4f}")
                 
                 # Record Metadata
                 results_by_task[task_name]["meta"].append({
@@ -489,6 +542,9 @@ def main():
                     "task": task_name,
                     "layer": layer_idx,
                     "accuracy": float(acc),
+                    "precision": float(prec),
+                    "recall": float(rec),
+                    "f1": float(f1),
                     "type": "probe"
                 })
 
