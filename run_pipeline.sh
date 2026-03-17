@@ -38,6 +38,11 @@ mkdir -p "$HF_HOME"
 # Extract the last part of the model ID for filenames (e.g., Qwen2-VL-2B-Instruct)
 MODEL_NAME=$(basename "$MODEL_ID")
 BATCH_SIZE=1
+if [[ "$DATASET_NAME" == "countbench" ]]; then
+    TEST_SIZE="${TEST_SIZE:-0.5}"
+else
+    TEST_SIZE="${TEST_SIZE:-0.2}"
+fi
 
 # Output log file combines MODEL_ID and DATASET_NAME
 MODEL_ID_SLUG="${MODEL_ID//\//_}"
@@ -50,6 +55,7 @@ echo "Dataset Name: $DATASET_NAME"
 echo "Log file: $OUTPUT_FILE"
 echo "Seed: $SEED"
 echo "Output Directory: $OUTPUT_DIR"
+echo "Test Split: $TEST_SIZE"
 
 # --- Probes ---
 
@@ -60,32 +66,32 @@ python3 generate_response_and_activation/get_activation_counting.py --model_id "
 echo -e "\n[1/3] Training Standard Probes..."
 
 echo "-> Ridge Regression Probe (Type 0)"
-python3 -u train/train_probes_on_counting.py --probe_type 0 --model_name "$MODEL_NAME" --data_dir "data/$DATASET_NAME" --seed "$SEED" --activation_dir "$OUTPUT_DIR" --output_dir "$OUTPUT_DIR" || echo "Ridge Probe failed, continuing..."
+python3 -u train/train_probes_on_counting.py --probe_type 0 --model_name "$MODEL_NAME" --data_dir "data/$DATASET_NAME" --seed "$SEED" --test_size "$TEST_SIZE" --activation_dir "$OUTPUT_DIR" --output_dir "$OUTPUT_DIR" || echo "Ridge Probe failed, continuing..."
 
 echo "-> MLP Probe (Type 1)"
-python3 -u train/train_probes_on_counting.py --probe_type 1 --model_name "$MODEL_NAME" --data_dir "data/$DATASET_NAME" --seed "$SEED" --activation_dir "$OUTPUT_DIR" --output_dir "$OUTPUT_DIR" || echo "MLP Probe failed, continuing..."
+python3 -u train/train_probes_on_counting.py --probe_type 1 --model_name "$MODEL_NAME" --data_dir "data/$DATASET_NAME" --seed "$SEED" --test_size "$TEST_SIZE" --activation_dir "$OUTPUT_DIR" --output_dir "$OUTPUT_DIR" || echo "MLP Probe failed, continuing..."
 
 echo "-> Logistic Regression Probe (Type 2)"
-python3 -u train/train_probes_on_counting.py --probe_type 2 --model_name "$MODEL_NAME" --data_dir "data/$DATASET_NAME" --seed "$SEED" --activation_dir "$OUTPUT_DIR" --output_dir "$OUTPUT_DIR" || echo "Logistic Probe failed, continuing..."
+python3 -u train/train_probes_on_counting.py --probe_type 2 --model_name "$MODEL_NAME" --data_dir "data/$DATASET_NAME" --seed "$SEED" --test_size "$TEST_SIZE" --activation_dir "$OUTPUT_DIR" --output_dir "$OUTPUT_DIR" || echo "Logistic Probe failed, continuing..."
 
 echo "-> Circular Regression Probe (Type 3)"
-python3 -u train/train_probes_on_counting.py --probe_type 3 --model_name "$MODEL_NAME" --data_dir "data/$DATASET_NAME" --seed "$SEED" --activation_dir "$OUTPUT_DIR" --output_dir "$OUTPUT_DIR" || echo "Circular Probe failed, continuing..."
+python3 -u train/train_probes_on_counting.py --probe_type 3 --model_name "$MODEL_NAME" --data_dir "data/$DATASET_NAME" --seed "$SEED" --test_size "$TEST_SIZE" --activation_dir "$OUTPUT_DIR" --output_dir "$OUTPUT_DIR" || echo "Circular Probe failed, continuing..."
 
 
 #--- Error Detectors ---
 echo -e "\n[2/3] Training Error Detectors..."
 
 echo "-> MLP Error Detector (Type 4)"
-python3 -u train/train_probes_on_counting.py --probe_type 4 --model_name "$MODEL_NAME" --data_dir "data/$DATASET_NAME" --seed "$SEED" --activation_dir "$OUTPUT_DIR" --output_dir "$OUTPUT_DIR" || echo "MLP Error Detector failed, continuing..."
+python3 -u train/train_probes_on_counting.py --probe_type 4 --model_name "$MODEL_NAME" --data_dir "data/$DATASET_NAME" --seed "$SEED" --test_size "$TEST_SIZE" --activation_dir "$OUTPUT_DIR" --output_dir "$OUTPUT_DIR" || echo "MLP Error Detector failed, continuing..."
 
 echo "-> Circular Error Detector (Type 5)"
-python3 -u train/train_probes_on_counting.py --probe_type 5 --model_name "$MODEL_NAME" --data_dir "data/$DATASET_NAME" --seed "$SEED" --activation_dir "$OUTPUT_DIR" --output_dir "$OUTPUT_DIR" || echo "Circular Error Detector failed, continuing..."
+python3 -u train/train_probes_on_counting.py --probe_type 5 --model_name "$MODEL_NAME" --data_dir "data/$DATASET_NAME" --seed "$SEED" --test_size "$TEST_SIZE" --activation_dir "$OUTPUT_DIR" --output_dir "$OUTPUT_DIR" || echo "Circular Error Detector failed, continuing..."
 
 echo "-> Logistic Error Detector (Type 6)"
-python3 -u train/train_probes_on_counting.py --probe_type 6 --model_name "$MODEL_NAME" --data_dir "data/$DATASET_NAME" --seed "$SEED" --activation_dir "$OUTPUT_DIR" --output_dir "$OUTPUT_DIR" || echo "Logistic Error Detector failed, continuing..."
+python3 -u train/train_probes_on_counting.py --probe_type 6 --model_name "$MODEL_NAME" --data_dir "data/$DATASET_NAME" --seed "$SEED" --test_size "$TEST_SIZE" --activation_dir "$OUTPUT_DIR" --output_dir "$OUTPUT_DIR" || echo "Logistic Error Detector failed, continuing..."
 
 echo "-> Circular Error Detector (Jointly) (Type 7)"
-python3 -u train/train_probes_on_counting.py --probe_type 7 --model_name "$MODEL_NAME" --data_dir "data/$DATASET_NAME" --seed "$SEED" --activation_dir "$OUTPUT_DIR" --output_dir "$OUTPUT_DIR" || echo "Circular Joint Error Detector failed, continuing..."
+python3 -u train/train_probes_on_counting.py --probe_type 7 --model_name "$MODEL_NAME" --data_dir "data/$DATASET_NAME" --seed "$SEED" --test_size "$TEST_SIZE" --activation_dir "$OUTPUT_DIR" --output_dir "$OUTPUT_DIR" || echo "Circular Joint Error Detector failed, continuing..."
 
 
 # --- Self Correction ---
@@ -105,4 +111,3 @@ echo "-> All modes (Circular Jointly Detector)"
 python3 -u self_correction/self_correction_counting.py --results_file "$OUTPUT_DIR/error_detector_detailed_results_circular_jointly_${DATASET_NAME}_${MODEL_NAME}.json" --all --message_type -1 --model_id "$MODEL_ID" --data_dir "data/$DATASET_NAME" --seed "$SEED" --output_dir "$OUTPUT_DIR" || echo "Self-Correction (Circular Jointly, all modes) failed, continuing..."
 
 echo -e "\nAll tasks finished."
-

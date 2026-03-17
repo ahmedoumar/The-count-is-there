@@ -18,8 +18,8 @@ fi
 
 # Defaults can be overridden via env vars.
 SEEDS_STR="${SEEDS:-6 24 42}"
-DATASETS_STR="${DATASETS:-diff_col_diff_shape sing_col_diff_shape sing_col_sing_shape}"
-MODELS_STR="${MODELS:-Qwen3-VL-2B-Instruct InternVL2-4B Qwen3-VL-8B-Instruct}"
+DATASETS_STR="${DATASETS:-diff_col_diff_shape diff_col_sing_shape sing_col_diff_shape sing_col_sing_shape}"
+MODELS_STR="${MODELS:-Qwen3-VL-2B-Instruct InternVL2-1B InternVL2-4B Qwen3-VL-8B-Instruct}"
 PROBES_STR="${PROBES:-mlp logistic_seperately circular_seperately circular_jointly}"
 
 MESSAGE_TYPE="${MESSAGE_TYPE:-stronger}"
@@ -35,6 +35,7 @@ read -r -a PROBES <<<"${PROBES_STR}"
 model_id_for() {
   case "$1" in
     Qwen3-VL-2B-Instruct) echo "Qwen/Qwen3-VL-2B-Instruct" ;;
+    InternVL2-1B) echo "OpenGVLab/InternVL2-1B" ;;
     InternVL2-4B) echo "OpenGVLab/InternVL2-4B" ;;
     Qwen3-VL-8B-Instruct) echo "Qwen/Qwen3-VL-8B-Instruct" ;;
     *)
