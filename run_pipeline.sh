@@ -19,7 +19,7 @@ OUTPUT_DIR="probing_results_SEED_${SEED}"
 source .vis_arith_proj/bin/activate
 
 # Change to the inner directory where data and scripts are located
-cd arithmetic-error-probing
+cd scripts/
 
 # Ensure output directory exists for every stage of the pipeline
 mkdir -p "$OUTPUT_DIR"
