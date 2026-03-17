@@ -17,9 +17,9 @@ Also runs SVCCA on activation projections (W_gt @ X, W_out @ X) for a
 sample-level view.
 
 Usage:
-    python visualization/svcca_probe_comparison.py --results_dir probing_results_SEED_42
-    python visualization/svcca_probe_comparison.py --results_dir probing_results_SEED_42 --probe_type logistic
-    python visualization/svcca_probe_comparison.py --all_seeds
+    python analysis_tmp/paper_analysis/svcca_probe_comparison.py --results_dir arithmetic-error-probing/probing_results_SEED_42
+    python analysis_tmp/paper_analysis/svcca_probe_comparison.py --results_dir arithmetic-error-probing/probing_results_SEED_42 --probe_type logistic
+    python analysis_tmp/paper_analysis/svcca_probe_comparison.py --all_seeds
 """
 
 import argparse
@@ -35,27 +35,51 @@ import torch
 
 # ── path setup ───────────────────────────────────────────────────────────────
 _SCRIPT_DIR = Path(__file__).resolve().parent
-_PKG_DIR = _SCRIPT_DIR.parent
+_REPO_ROOT = _SCRIPT_DIR.parents[1]
+_PKG_DIR = _REPO_ROOT / "arithmetic-error-probing"
+_ANALYSIS_DIR = _SCRIPT_DIR
 if str(_PKG_DIR) not in sys.path:
     sys.path.insert(0, str(_PKG_DIR))
 
 # ── constants ─────────────────────────────────────────────────────────────────
 PROBE_TYPES = ("linear", "mlp", "logistic", "circular")
+PROBE_LABELS = {
+    "linear": "Lin",
+    "logistic": "Log",
+    "mlp": "MLP",
+    "circular": "Circ",
+}
+DATASET_LABELS = {
+    "diff_col_diff_shape": "DC-DS",
+    "diff_col_sing_shape": "DC-SS",
+    "sing_col_diff_shape": "SC-DS",
+    "sing_col_sing_shape": "SC-SS",
+}
 
 # Regex to parse probe filenames:
 #   {probe_type}_{dataset}_{model}_{gt|output}_probe_best_layer_{N}.pt
-# Dataset names are known: diff_col_diff_shape, sing_col_diff_shape, sing_col_sing_shape
+# Dataset names are known: diff_col_diff_shape, diff_col_sing_shape,
+# sing_col_diff_shape, sing_col_sing_shape
 _KNOWN_DATASETS = (
     "diff_col_diff_shape",
+    "diff_col_sing_shape",
     "sing_col_diff_shape",
     "sing_col_sing_shape",
 )
 _PROBE_RE = re.compile(
     r"^(?P<probe_type>linear|mlp|logistic|circular)"
-    r"_(?P<dataset>diff_col_diff_shape|sing_col_diff_shape|sing_col_sing_shape)"
+    r"_(?P<dataset>diff_col_diff_shape|diff_col_sing_shape|sing_col_diff_shape|sing_col_sing_shape)"
     r"_(?P<model>.+?)"
     r"_(?P<supervision>gt|output)_probe_best_layer_(?P<layer>\d+)\.pt$"
 )
+
+
+def _probe_label(name: str) -> str:
+    return PROBE_LABELS.get(name, name)
+
+
+def _dataset_label(name: str) -> str:
+    return DATASET_LABELS.get(name, name)
 
 
 # ── weight extraction ─────────────────────────────────────────────────────────
@@ -165,8 +189,9 @@ def svcca_on_projections(
     P_out = activations @ W_out.T  # [n, out_out]
 
     # SVD-truncate the projection matrices to find their principal directions
-    Va = _svd_truncate(P_gt.T, k)   # [out_gt, k] → directions in output space
-    Vb = _svd_truncate(P_out.T, k)  # [out_out, k]
+    # in probe-output space so the projected matrices stay shape-compatible.
+    Va = _svd_truncate(P_gt, k)   # [out_gt, k]
+    Vb = _svd_truncate(P_out, k)  # [out_out, k]
 
     # Project activations onto these bases: [n, k]
     Pa_proj = P_gt @ Va
@@ -347,7 +372,7 @@ def main():
     )
     parser.add_argument(
         "--all_seeds", action="store_true",
-        help="Scan all probing_results_SEED_* directories in the package root."
+        help="Scan all probing_results_SEED_* directories in the package results root."
     )
     parser.add_argument(
         "--probe_type", type=str, nargs="+", choices=list(PROBE_TYPES),
@@ -392,7 +417,7 @@ def main():
         sys.exit(1)
 
     print(f"\nFound {len(all_pairs)} probe pairs across {len(results_dirs)} seed dir(s).\n")
-    print(f"{'Seed':>5} {'Model':<30} {'Dataset':<25} {'Probe':>10} "
+    print(f"{'Seed':>5} {'Model':<30} {'Dataset':<8} {'Probe':>5} "
           f"{'GT_L':>5} {'Out_L':>5} {'W-SVCCA':>9} {'A-SVCCA':>9} {'Interpretation'}")
     print("-" * 120)
 
@@ -408,7 +433,7 @@ def main():
         a_str = f"{a_score:.3f}" if np.isfinite(a_score) else "  N/A"
 
         print(
-            f"{r['seed']:>5} {r['model']:<30} {r['dataset']:<25} {r['probe_type']:>10} "
+            f"{r['seed']:>5} {r['model']:<30} {_dataset_label(r['dataset']):<8} {_probe_label(r['probe_type']):>5} "
             f"{r['gt_layer']:>5} {r['out_layer']:>5} {w_str:>9} {a_str:>9}  "
             f"{interpret_score(w_score)}"
         )
@@ -422,7 +447,7 @@ def main():
         subset = [r for r in all_results if r["probe_type"] == pt]
         scores = [r["weight_svcca"] for r in subset if np.isfinite(r.get("weight_svcca", float("nan")))]
         if scores:
-            print(f"  {pt:<12}  n={len(scores):>3}  mean={np.mean(scores):.3f}  "
+            print(f"  {_probe_label(pt):<12}  n={len(scores):>3}  mean={np.mean(scores):.3f}  "
                   f"std={np.std(scores):.3f}  "
                   f"min={np.min(scores):.3f}  max={np.max(scores):.3f}")
 
@@ -453,7 +478,7 @@ def main():
     print("         This is the strongest mechanistic justification for error-detection probing.")
 
     # ── save CSV ───────────────────────────────────────────────────────────────
-    csv_path = args.output_csv or str(_PKG_DIR / "svcca_results.csv")
+    csv_path = args.output_csv or str(_ANALYSIS_DIR / "svcca_results.csv")
     fieldnames = [
         "seed", "model", "dataset", "probe_type",
         "gt_layer", "out_layer", "same_layer",

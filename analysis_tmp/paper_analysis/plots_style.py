@@ -41,7 +41,7 @@ def savefig_both(fig: plt.Figure, out_dir: Path, stem: str, tight: bool = True) 
     if tight:
         fig.tight_layout()
     fig.savefig(out_dir / f"{stem}.pdf")
-    fig.savefig(out_dir / f"{stem}.png")
+    #fig.savefig(out_dir / f"{stem}.png")
 
 
 def close_fig(fig: Optional[plt.Figure]) -> None:

@@ -280,6 +280,7 @@ def evaluate_detector_detailed(model, id_to_hidden, layer_idx, metadata, detecto
         
         results.append({
             "id": item['id'],
+            "question": item.get('question'),
             "prediction": int(pred_val),    # 1=Correct, 0=Error
             "ground_truth": int(true_val),  # 1=Correct, 0=Error
             "confidence": float(confidences[i]),
@@ -300,6 +301,7 @@ def main():
     parser.add_argument("--data_dir", type=str, default="data/counting", help="Directory containing metadata")
     parser.add_argument("--activation_dir", type=str, default="generate_response_and_activation", help="Directory containing activations")
     parser.add_argument("--output_dir", type=str, default="probing_results", help="Directory to save trained probes and reports")
+    parser.add_argument("--test_size", type=float, default=0.2, help="Fraction of data for test set (default: 0.2). Use 0.5 for CountBench.")
     args = parser.parse_args()
 
     # Set Global Seed
@@ -408,13 +410,13 @@ def main():
     try:
         train_meta, test_meta = train_test_split(
             balanced_metadata,
-            test_size=0.2,
+            test_size=args.test_size,
             random_state=args.seed,
             stratify=stratify_labels,
         )
     except ValueError as e:
         print(f"[WARN] Stratified split failed ({e}). Falling back to non-stratified split.")
-        train_meta, test_meta = train_test_split(balanced_metadata, test_size=0.2, random_state=args.seed)
+        train_meta, test_meta = train_test_split(balanced_metadata, test_size=args.test_size, random_state=args.seed)
     
     print(f"Train size: {len(train_meta)}, Test size: {len(test_meta)}")
     # Save Metadata splits for reproducibility/analysis

@@ -12,6 +12,23 @@ IMAGENET_MEAN = (0.485, 0.456, 0.406)
 IMAGENET_STD = (0.229, 0.224, 0.225)
 
 
+def _clean_up_tokenization_text(text):
+    if not isinstance(text, str):
+        return text
+    return (
+        text.replace(" .", ".")
+        .replace(" ?", "?")
+        .replace(" !", "!")
+        .replace(" ,", ",")
+        .replace(" ' ", "'")
+        .replace(" n't", "n't")
+        .replace(" 'm", "'m")
+        .replace(" 's", "'s")
+        .replace(" 've", "'ve")
+        .replace(" 're", "'re")
+    )
+
+
 def detect_model_family(model_id):
     lowered = str(model_id).lower()
     if "internvl" in lowered:
@@ -256,15 +273,19 @@ def _patch_tied_weights_keys():
 
 
 def _ensure_dynamic_cache_seen_tokens():
-    """Add compatibility shims to ``DynamicCache`` for deprecated attributes.
+    """Add compatibility shims to ``DynamicCache`` for older InternVL remote code.
 
-    transformers >= 5.0 removed several ``DynamicCache`` attributes that
-    InternVL2-4B's remote Phi3 code still references:
+    transformers >= 5.0 changed the cache API in ways that older InternVL
+    backends still assume:
     - ``seen_tokens``  → replaced by ``get_seq_length()``
     - ``get_usable_length(new_seq_len, layer_idx)`` → removed
     - ``get_max_length()`` → removed
+    - tuple-style indexing like ``past_key_values[0][0]`` is no longer available
 
-    We add permanent shims so the old remote code keeps working.
+    InternVL2-4B's Phi3 path uses the deprecated attributes, while InternVL2-1B
+    and InternVL2-2B's InternLM2 path still indexes caches as if they were the
+    legacy tuple-of-tuples format. We add shims for both behaviors here so the
+    backend works across InternVL model sizes.
     """
     try:
         from transformers import DynamicCache
@@ -281,6 +302,20 @@ def _ensure_dynamic_cache_seen_tokens():
 
     if not hasattr(DynamicCache, "get_max_length"):
         DynamicCache.get_max_length = lambda self: None
+
+    if not hasattr(DynamicCache, "__getitem__"):
+        def _getitem(self, layer_idx):
+            if isinstance(layer_idx, slice):
+                return tuple(self)[layer_idx]
+
+            layer = self.layers[layer_idx]
+            return (
+                layer.keys,
+                layer.values,
+                getattr(layer, "_sliding_window_tensor", None),
+            )
+
+        DynamicCache.__getitem__ = _getitem
 
 
 def _patch_internvl_phi3_for_transformers5(model):
@@ -386,6 +421,293 @@ def _patch_internvl_phi3_for_transformers5(model):
     inner_cls.forward = _patched_inner_forward
 
 
+def _patch_internvl_internlm2_for_transformers5(model):
+    """Patch InternVL's InternLM2 path for transformers >= 5.x.
+
+    InternVL's remote ``InternVLChatModel.generate`` forwards only
+    ``inputs_embeds`` into ``language_model.generate``. With newer
+    transformers, the subsequent cached decoding step may then call
+    ``prepare_inputs_for_generation`` with ``input_ids=None``, and the old
+    InternLM2 code crashes on ``input_ids.shape``.
+
+    We mirror the working 1B/4B compatibility approach:
+    - pass both ``input_ids`` and ``inputs_embeds`` into the language model
+      so GenerationMixin can track the real token ids across steps;
+    - add a narrow fallback in ``prepare_inputs_for_generation`` for stale
+      call sites that still omit ``input_ids``.
+    """
+    language_model = getattr(model, "language_model", None)
+    if language_model is None:
+        return
+
+    cls_name = type(language_model).__name__
+    if "InternLM2" not in cls_name:
+        return
+
+    import functools
+
+    model_cls = type(model)
+    if not getattr(model_cls.generate, "_codex_internlm2_generate_patch", False):
+        _original_generate = model_cls.generate
+
+        @functools.wraps(_original_generate)
+        def _patched_generate(
+            self,
+            pixel_values=None,
+            input_ids=None,
+            attention_mask=None,
+            visual_features=None,
+            generation_config=None,
+            output_hidden_states=None,
+            **generate_kwargs,
+        ):
+            assert self.img_context_token_id is not None
+
+            text_input_ids = input_ids
+            if pixel_values is not None:
+                if visual_features is not None:
+                    vit_embeds = visual_features
+                else:
+                    vit_embeds = self.extract_feature(pixel_values)
+
+                input_embeds = self.language_model.get_input_embeddings()(input_ids)
+                batch_size, seq_len, hidden_size = input_embeds.shape
+                flat_embeds = input_embeds.reshape(batch_size * seq_len, hidden_size)
+                flat_input_ids = input_ids.reshape(batch_size * seq_len)
+                selected = flat_input_ids == self.img_context_token_id
+                assert selected.sum() != 0
+                flat_embeds[selected] = vit_embeds.reshape(-1, hidden_size).to(flat_embeds.device)
+                input_embeds = flat_embeds.reshape(batch_size, seq_len, hidden_size)
+                text_input_ids = input_ids.reshape(batch_size, seq_len)
+            else:
+                input_embeds = self.language_model.get_input_embeddings()(input_ids)
+
+            return self.language_model.generate(
+                input_ids=text_input_ids,
+                inputs_embeds=input_embeds,
+                attention_mask=attention_mask,
+                generation_config=generation_config,
+                output_hidden_states=output_hidden_states,
+                use_cache=True,
+                **generate_kwargs,
+            )
+
+        _patched_generate._codex_internlm2_generate_patch = True
+        model_cls.generate = _patched_generate
+
+    def _infer_batch_and_device(input_ids=None, attention_mask=None, inputs_embeds=None, past_key_values=None):
+        if input_ids is not None:
+            return input_ids.shape[0], input_ids.device
+        if inputs_embeds is not None:
+            return inputs_embeds.shape[0], inputs_embeds.device
+        if attention_mask is not None:
+            return attention_mask.shape[0], attention_mask.device
+        if past_key_values is not None:
+            first_past = past_key_values[0][0]
+            return first_past.shape[0], first_past.device
+        device = getattr(language_model, "device", None)
+        if device is None:
+            device = next(language_model.parameters()).device
+        return 1, device
+
+    lm_cls = type(language_model)
+    if hasattr(lm_cls, "_cache_dependant_input_preparation") and not getattr(
+        lm_cls._cache_dependant_input_preparation,
+        "_codex_internlm2_cache_prep_patch",
+        False,
+    ):
+        _original_cache_prep = lm_cls._cache_dependant_input_preparation
+
+        @functools.wraps(_original_cache_prep)
+        def _patched_cache_prep(self, input_ids, inputs_embeds, cache_position):
+            if cache_position is None:
+                if inputs_embeds is not None:
+                    seq_len = inputs_embeds.shape[1]
+                    device = inputs_embeds.device
+                elif input_ids is not None:
+                    seq_len = input_ids.shape[1]
+                    device = input_ids.device
+                else:
+                    seq_len = 0
+                    device = getattr(self, "device", None)
+                    if device is None:
+                        device = next(self.parameters()).device
+                cache_position = torch.arange(seq_len, device=device, dtype=torch.long)
+
+            return _original_cache_prep(self, input_ids, inputs_embeds, cache_position)
+
+        _patched_cache_prep._codex_internlm2_cache_prep_patch = True
+        lm_cls._cache_dependant_input_preparation = _patched_cache_prep
+
+    if not getattr(lm_cls.forward, "_codex_internlm2_forward_patch", False):
+        _original_causal_forward = lm_cls.forward
+
+        @functools.wraps(_original_causal_forward)
+        def _patched_causal_forward(
+            self,
+            input_ids=None,
+            attention_mask=None,
+            position_ids=None,
+            past_key_values=None,
+            inputs_embeds=None,
+            labels=None,
+            use_cache=None,
+            output_attentions=None,
+            output_hidden_states=None,
+            return_dict=None,
+            **kwargs,
+        ):
+            kwargs.pop("cache_position", None)
+
+            if input_ids is None and inputs_embeds is None:
+                batch_size, device = _infer_batch_and_device(
+                    attention_mask=attention_mask,
+                    past_key_values=past_key_values,
+                )
+                seq_len = 1 if past_key_values is not None else 0
+                input_ids = torch.zeros(batch_size, seq_len, dtype=torch.long, device=device)
+            elif input_ids is not None and input_ids.shape[-1] == 0 and inputs_embeds is None:
+                if past_key_values is not None:
+                    input_ids = torch.zeros(
+                        input_ids.shape[0],
+                        1,
+                        dtype=input_ids.dtype,
+                        device=input_ids.device,
+                    )
+
+            return _original_causal_forward(
+                self,
+                input_ids=input_ids,
+                attention_mask=attention_mask,
+                position_ids=position_ids,
+                past_key_values=past_key_values,
+                inputs_embeds=inputs_embeds,
+                labels=labels,
+                use_cache=use_cache,
+                output_attentions=output_attentions,
+                output_hidden_states=output_hidden_states,
+                return_dict=return_dict,
+            )
+
+        _patched_causal_forward._codex_internlm2_forward_patch = True
+        lm_cls.forward = _patched_causal_forward
+
+    if not getattr(
+        lm_cls.prepare_inputs_for_generation,
+        "_codex_internlm2_prepare_patch",
+        False,
+    ):
+        _original_prepare = lm_cls.prepare_inputs_for_generation
+
+        @functools.wraps(_original_prepare)
+        def _patched_prepare(
+            self,
+            input_ids,
+            past_key_values=None,
+            attention_mask=None,
+            inputs_embeds=None,
+            **kwargs,
+        ):
+            if past_key_values is not None:
+                try:
+                    first_past = past_key_values[0][0]
+                except Exception:
+                    first_past = None
+                if first_past is None:
+                    past_key_values = None
+
+            if input_ids is None:
+                if inputs_embeds is not None:
+                    batch_size = inputs_embeds.shape[0]
+                    device = inputs_embeds.device
+                elif attention_mask is not None:
+                    batch_size = attention_mask.shape[0]
+                    device = attention_mask.device
+                else:
+                    batch_size = 1
+                    device = getattr(self, "device", None)
+                    if device is None:
+                        device = next(self.parameters()).device
+
+                seq_len = 1 if past_key_values is not None else 0
+                input_ids = torch.zeros(batch_size, seq_len, dtype=torch.long, device=device)
+            elif input_ids.shape[-1] == 0 and past_key_values is not None:
+                input_ids = torch.zeros(
+                    input_ids.shape[0],
+                    1,
+                    dtype=input_ids.dtype,
+                    device=input_ids.device,
+                )
+
+            return _original_prepare(
+                self,
+                input_ids=input_ids,
+                past_key_values=past_key_values,
+                attention_mask=attention_mask,
+                inputs_embeds=inputs_embeds,
+                **kwargs,
+            )
+
+        _patched_prepare._codex_internlm2_prepare_patch = True
+        lm_cls.prepare_inputs_for_generation = _patched_prepare
+
+    inner_model = getattr(language_model, "model", None)
+    if inner_model is None:
+        return
+
+    inner_cls = type(inner_model)
+    if not getattr(inner_cls.forward, "_codex_internlm2_inner_forward_patch", False):
+        _original_inner_forward = inner_cls.forward
+
+        @functools.wraps(_original_inner_forward)
+        def _patched_inner_forward(
+            self,
+            input_ids=None,
+            attention_mask=None,
+            position_ids=None,
+            past_key_values=None,
+            inputs_embeds=None,
+            use_cache=None,
+            output_attentions=None,
+            output_hidden_states=None,
+            return_dict=None,
+            **kwargs,
+        ):
+            kwargs.pop("cache_position", None)
+
+            if input_ids is None and inputs_embeds is None:
+                batch_size, device = _infer_batch_and_device(
+                    attention_mask=attention_mask,
+                    past_key_values=past_key_values,
+                )
+                seq_len = 1 if past_key_values is not None else 0
+                input_ids = torch.zeros(batch_size, seq_len, dtype=torch.long, device=device)
+            elif input_ids is not None and input_ids.shape[-1] == 0 and inputs_embeds is None:
+                if past_key_values is not None:
+                    input_ids = torch.zeros(
+                        input_ids.shape[0],
+                        1,
+                        dtype=input_ids.dtype,
+                        device=input_ids.device,
+                    )
+
+            return _original_inner_forward(
+                self,
+                input_ids=input_ids,
+                attention_mask=attention_mask,
+                position_ids=position_ids,
+                past_key_values=past_key_values,
+                inputs_embeds=inputs_embeds,
+                use_cache=use_cache,
+                output_attentions=output_attentions,
+                output_hidden_states=output_hidden_states,
+                return_dict=return_dict,
+            )
+
+        _patched_inner_forward._codex_internlm2_inner_forward_patch = True
+        inner_cls.forward = _patched_inner_forward
+
+
 def load_internvl_model_and_tokenizer(model_id):
     from transformers import AutoModel, AutoTokenizer
 
@@ -451,9 +773,12 @@ def load_internvl_model_and_tokenizer(model_id):
         use_fast=False,
         revision=revision,
     )
+    if not hasattr(tokenizer, "clean_up_tokenization"):
+        tokenizer.clean_up_tokenization = _clean_up_tokenization_text
     ensure_language_model_generate(model)
     _ensure_dynamic_cache_seen_tokens()
     _patch_internvl_phi3_for_transformers5(model)
+    _patch_internvl_internlm2_for_transformers5(model)
 
     # Suppress noisy logging error from transformers' AttentionMaskConverter
     # deprecation warning (bug: logger.warning_once(msg, FutureWarning) with bad formatting).
@@ -484,6 +809,17 @@ def ensure_language_model_generate(model):
         {},
     )
     language_model.__class__ = patched_cls
+
+    # Inject a generation_config object (transformers >= 4.45 expects this on GenerationMixin)
+    if not hasattr(language_model, "generation_config"):
+        from transformers import GenerationConfig
+        try:
+            language_model.generation_config = GenerationConfig.from_model_config(
+                language_model.config
+            )
+        except Exception:
+            # Fallback if from_model_config fails
+            language_model.generation_config = GenerationConfig()
 
 
 def _extract_hidden_tensor(output):

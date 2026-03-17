@@ -2,6 +2,16 @@ import argparse
 import json
 import os
 import random
+import sys
+import traceback
+
+# Ensure the parent directory (project root) is on sys.path so that sibling
+# modules like counting_vlm_backend are importable when this script is invoked
+# as ``python generate_response_and_activation/get_activation_counting.py``.
+_SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+_PARENT_DIR = os.path.dirname(_SCRIPT_DIR)
+if _PARENT_DIR not in sys.path:
+    sys.path.insert(0, _PARENT_DIR)
 
 import numpy as np
 import torch
@@ -126,7 +136,8 @@ def select_qwen_model_class(model_id):
     return AutoModelForCausalLM
 
 
-def build_qwen_messages(image_path):
+def build_qwen_messages(image_path, question=None):
+    user_text = question if question else USER_PROMPT
     return [
         {
             "role": "system",
@@ -136,7 +147,7 @@ def build_qwen_messages(image_path):
             "role": "user",
             "content": [
                 {"type": "image", "image": image_path},
-                {"type": "text", "text": USER_PROMPT},
+                {"type": "text", "text": user_text},
             ],
         },
     ]
@@ -156,7 +167,7 @@ def load_qwen_model_and_processor(model_id):
     return model, processor
 
 
-def collect_qwen_activations(model, processor, metadata, data_dir, batch_size):
+def collect_qwen_activations(model, processor, metadata, data_dir, batch_size, question_field=None):
     id_to_hidden = {}
     model_device = get_model_device(model)
     is_qwen3 = "Qwen3" in str(model.__class__.__name__)
@@ -172,7 +183,8 @@ def collect_qwen_activations(model, processor, metadata, data_dir, batch_size):
             if image_path is None:
                 print(f"[WARN] Could not resolve image path for sample {item.get('id')}. Skipping.")
                 continue
-            messages = build_qwen_messages(image_path)
+            question = item.get(question_field) if question_field else None
+            messages = build_qwen_messages(image_path, question=question)
             valid_items.append(item)
             batch_messages.append(messages)
 
@@ -263,7 +275,7 @@ def collect_qwen_activations(model, processor, metadata, data_dir, batch_size):
     return id_to_hidden
 
 
-def collect_internvl_activations(model, tokenizer, metadata, data_dir):
+def collect_internvl_activations(model, tokenizer, metadata, data_dir, question_field=None):
     id_to_hidden = {}
     print("Processing InternVL samples one-by-one (batch_size is ignored for this backend)...")
 
@@ -274,15 +286,25 @@ def collect_internvl_activations(model, tokenizer, metadata, data_dir):
             continue
 
         try:
+            if question_field and item.get(question_field):
+                query = (
+                    "<image>\n"
+                    f"{item[question_field]} "
+                    "Output only the final count in the format {count}."
+                )
+            else:
+                query = INTERNVL_QUERY
             response, sample_layers = run_internvl_chat_with_all_activations(
                 model=model,
                 tokenizer=tokenizer,
                 image_path=image_path,
-                query=INTERNVL_QUERY,
+                query=query,
                 max_new_tokens=128,
             )
         except Exception as exc:
             print(f"[WARN] InternVL failed on sample {item.get('id')}: {exc}")
+            if os.environ.get("COUNTING_DEBUG_TRACEBACK") == "1":
+                print(traceback.format_exc())
             continue
 
         if sample_layers is None:
@@ -320,6 +342,16 @@ def main():
         default="generate_response_and_activation",
         help="Directory to save activations and generated responses",
     )
+    parser.add_argument(
+        "--question_field",
+        type=str,
+        default=None,
+        help=(
+            "Name of a field in metadata.jsonl whose value is the per-sample "
+            "question to use (e.g. 'question' for CountBench).  When unset, "
+            "the generic USER_PROMPT is used."
+        ),
+    )
     args = parser.parse_args()
 
     seed_everything(args.seed)
@@ -332,6 +364,9 @@ def main():
 
     with open(metadata_path, "r") as f:
         metadata = [json.loads(line) for line in f]
+    max_samples = os.environ.get("COUNTING_DEBUG_MAX_SAMPLES")
+    if max_samples:
+        metadata = metadata[: int(max_samples)]
     for item in metadata:
         item.setdefault("model_response", "")
 
@@ -355,6 +390,7 @@ def main():
                 metadata=metadata,
                 data_dir=args.data_dir,
                 batch_size=args.batch_size,
+                question_field=args.question_field,
             )
         elif model_family == MODEL_FAMILY_INTERNVL:
             model, tokenizer = load_internvl_model_and_tokenizer(args.model_id)
@@ -363,6 +399,7 @@ def main():
                 tokenizer=tokenizer,
                 metadata=metadata,
                 data_dir=args.data_dir,
+                question_field=args.question_field,
             )
         else:
             print(f"Error: unsupported model family '{model_family}'")

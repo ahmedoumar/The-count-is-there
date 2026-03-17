@@ -206,10 +206,10 @@ def generate_qwen_response(model, processor, messages, max_new_tokens=512):
     return output_text
 
 
-def generate_internvl_response(model, tokenizer, image_path, prior_response, message, max_new_tokens=512):
+def generate_internvl_response(model, tokenizer, image_path, prior_response, message, question, max_new_tokens=512):
     query = (
-        "<image>\n"
-        f"{BASE_QUESTION}\n"
+        f"<image>\n"
+        f"{question}\n"
         f"Your previous answer was: {prior_response}\n"
         f"{message}"
     )
@@ -250,6 +250,8 @@ def evaluate_vision_correction(
             continue
 
         try:
+            item_question = item.get("question", BASE_QUESTION)
+            
             if model_family == MODEL_FAMILY_QWEN:
                 messages = [
                     {
@@ -260,7 +262,7 @@ def evaluate_vision_correction(
                         "role": "user",
                         "content": [
                             {"type": "image", "image": image_path},
-                            {"type": "text", "text": BASE_QUESTION},
+                            {"type": "text", "text": item_question},
                         ],
                     },
                     {
@@ -280,6 +282,7 @@ def evaluate_vision_correction(
                     image_path=image_path,
                     prior_response=item.get("model_response", ""),
                     message=message,
+                    question=item_question,
                 )
 
             new_count = parse_response(output_text)
