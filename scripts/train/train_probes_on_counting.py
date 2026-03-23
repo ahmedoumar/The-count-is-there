@@ -344,7 +344,7 @@ def main():
     
     print(f"Using model tag '{model_tag}' for file resolution.")
     print(f"Loading activations from {activation_path}...")
-    id_to_hidden = torch.load(activation_path)
+    id_to_hidden = torch.load(activation_path, weights_only=False)
     
     # Try to load metadata with responses
     metadata_path = None
@@ -516,15 +516,15 @@ def main():
 
             for layer_idx in tqdm(range(num_layers)):
                 seed_everything(args.seed)
-                
+
                 # Prepare Data
                 X_train, Y_train = prepare_data_for_layer(id_to_hidden, layer_idx, train_meta, value_func, device)
                 X_test, Y_test = prepare_data_for_layer(id_to_hidden, layer_idx, test_meta, value_func, device)
-                
+
                 # Train & Test
                 probe_model = train_fn(X_train, Y_train)
                 acc = test_fn(X_test, Y_test, probe_model)
-                
+
                 # Compute precision, recall, F1 (macro-averaged)
                 y_pred = get_probe_predictions(probe_model, X_test, arch)
                 y_true = Y_test.long().cpu().numpy()
@@ -534,10 +534,10 @@ def main():
                     )
                 else:
                     prec, rec, f1 = 0.0, 0.0, 0.0
-                
+
                 accuracy_results[arch][task_name].append(float(acc))
                 print(f"Layer {layer_idx}: acc={acc:.4f}  prec={prec:.4f}  rec={rec:.4f}  f1={f1:.4f}")
-                
+
                 # Record Metadata
                 results_by_task[task_name]["meta"].append({
                     "architecture": arch,
@@ -561,7 +561,7 @@ def main():
                 del X_train, Y_train, X_test, Y_test, probe_model
                 if torch.cuda.is_available():
                     torch.cuda.empty_cache()
-            
+
             print(f"Best Accuracy for {arch} on {task_name}: {max(accuracy_results[arch][task_name]):.4f}")
 
 

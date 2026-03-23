@@ -7,184 +7,204 @@ import matplotlib.pyplot as plt
 import seaborn as sns
 import pandas as pd
 
-# Define consistent color palette
-COLOR_PALETTE = {
-    # Architectures
-    "mlp": "tab:red",
-    "linear": "tab:blue",
-    "logistic": "tab:green",
-    "circular": "tab:orange",
-    "circular_jointly": "tab:purple",
-    "circular_seperately": "tab:brown",
-    "logistic_seperately": "tab:olive",
-    "output_probe": "tab:cyan",
-    "gt_probe": "tab:pink",
-    
-    # States (for bar plot)
-    "Before Correction": "dodgerblue",
-    "After Correction": "tomato"
+# Short display names for architecture labels
+ARCH_SHORT_NAMES = {
+    "linear": "Lin",
+    "logistic": "Log",
+    "circular": "Circ",
+    "mlp": "MLP",
+    "circular_jointly": "Circ-J",
+    "circular_seperately": "Circ-S",
+    "logistic_seperately": "Log-S",
+    "output_probe": "Out",
+    "gt_probe": "GT",
 }
 
-def visualize_layerwise_performance(results_dir, output_dir, data_prefix, model_prefix):
-    """
-    Visualizes layer-wise accuracy for different probes and tasks.
-    Filters files that contain both data_prefix and model_prefix.
-    """
-    all_files = glob.glob(os.path.join(results_dir, "test_*_metadata_*.json"))
-    # Filter files ensuring both prefixes are present in the basename
-    metadata_files = [f for f in all_files if data_prefix in os.path.basename(f) and model_prefix in os.path.basename(f)]
-    
-    data = []
-    for filepath in metadata_files:
-        filename = os.path.basename(filepath)
-        
-        try:
-            with open(filepath, 'r') as f:
-                content = json.load(f)
-            
-            # Warning: The file content is a list of dicts based on previous `head` output
-            if isinstance(content, list):
-                for entry in content:
-                    # entry has 'architecture', 'task', 'layer', 'accuracy', etc.
-                    data.append({
-                        "Architecture": entry.get("architecture", "unknown"),
-                        "Task": entry.get("task", "unknown"),
-                        "Layer": entry.get("layer", 0),
-                        "Accuracy": entry.get("accuracy", 0.0)
-                    })
-        except Exception as e:
-            print(f"Error reading {filename}: {e}")
-            continue
+# Color palette keyed by short arch names
+COLOR_PALETTE = {
+    "Lin": "tab:blue",
+    "Log": "tab:orange",
+    "Circ": "tab:green",
+    "MLP": "tab:red",
+    "Circ-J": "tab:purple",
+    "Circ-S": "tab:brown",
+    "Log-S": "tab:olive",
+    "Out": "tab:cyan",
+    "GT": "tab:pink",
 
-    if not data:
-        print(f"No layer-wise data found matching prefixes '{data_prefix}' and '{model_prefix}'.")
+    # States (for bar plot)
+    "Before Correction": "dodgerblue",
+    "After Correction": "tomato",
+}
+
+# Dataset name abbreviations
+DATASET_ABBREV = {
+    "diff_col_diff_shape": "DC-DS",
+    "diff_col_sing_shape": "DC-SS",
+    "sing_col_diff_shape": "SC-DS",
+    "sing_col_sing_shape": "SC-SS",
+}
+
+
+def abbreviate_dataset(name):
+    """Return short abbreviation for known dataset names, or auto-abbreviate."""
+    if name in DATASET_ABBREV:
+        return DATASET_ABBREV[name]
+    # Auto-abbreviate: diff_col_sing_shape -> DC-SS
+    parts = [p[0].upper() for p in name.split("_")]
+    groups = ["".join(parts[i:i+2]) for i in range(0, len(parts), 2)]
+    return "-".join(groups)
+
+
+def collect_layerwise_data(results_dirs, data_prefix, model_prefix):
+    """
+    Collect layer-wise F1 entries from all result directories.
+    Each directory is typically one seed run.
+    Returns a DataFrame with columns: Architecture, Task, Layer, F1.
+    """
+    data = []
+    for results_dir in results_dirs:
+        all_files = glob.glob(os.path.join(results_dir, "**", "test_*_metadata_*.json"), recursive=True)
+        metadata_files = [
+            f for f in all_files
+            if data_prefix in os.path.basename(f) and model_prefix in os.path.basename(f)
+        ]
+        for filepath in metadata_files:
+            try:
+                with open(filepath, 'r') as f:
+                    content = json.load(f)
+                if isinstance(content, list):
+                    for entry in content:
+                        arch = entry.get("architecture", "unknown")
+                        data.append({
+                            "Architecture": ARCH_SHORT_NAMES.get(arch, arch),
+                            "Task": entry.get("task", "unknown"),
+                            "Layer": entry.get("layer", 0),
+                            "F1": entry.get("f1", 0.0),
+                        })
+            except Exception as e:
+                print(f"Error reading {filepath}: {e}")
+    return pd.DataFrame(data)
+
+
+def visualize_layerwise_performance(results_dirs, output_dir, data_prefix, model_prefix):
+    """
+    Visualizes layer-wise Probe F1 aggregated across all results_dirs (seeds).
+    Confidence bands are drawn from variance across seeds.
+    """
+    df = collect_layerwise_data(results_dirs, data_prefix, model_prefix)
+
+    if df.empty:
+        print(f"No layer-wise data found matching '{data_prefix}' and '{model_prefix}'.")
         return
 
-    df = pd.DataFrame(data)
-    
-    # Generate a plot for each task
     tasks = df['Task'].unique()
     sns.set_theme(style="whitegrid")
-    
-    for task in tasks:
-        plt.figure(figsize=(10, 6))
-        task_df = df[df['Task'] == task]
-        
-        sns.lineplot(data=task_df, x="Layer", y="Accuracy", hue="Architecture", marker="o", palette=COLOR_PALETTE)
-        
-        plt.title(f"Layer-wise Accuracy for Task: {task}")
-        plt.xlabel("Layer Index")
-        plt.ylabel("Accuracy")
-        plt.ylim(0, 1)
-        plt.legend(title="Probe Architecture")
-        plt.tight_layout()
-        
-        # Output filename with prefixes at the beginning
-        output_filename = f"{data_prefix}_{model_prefix}_plot_layerwise_accuracy_{task}.pdf"
-        output_path = os.path.join(output_dir, output_filename)
-        plt.savefig(output_path)
-        plt.close()
-        print(f"Saved plot per task {task} to {output_path}")
+    dataset_label = abbreviate_dataset(data_prefix)
 
-def visualize_self_correction_efficacy(results_dir, output_dir, data_prefix, model_prefix):
+    for task in tasks:
+        fig, ax = plt.subplots(figsize=(8, 5))
+        task_df = df[df['Task'] == task]
+
+        sns.lineplot(
+            data=task_df,
+            x="Layer", y="F1",
+            hue="Architecture",
+            palette=COLOR_PALETTE,
+            errorbar="sd",
+            ax=ax,
+        )
+
+        ax.set_title(f"{model_prefix} | {task} | {dataset_label}")
+        ax.set_xlabel("Layer")
+        ax.set_ylabel("Probe F1")
+        ax.set_ylim(0, 1)
+        ax.legend(title="Architecture")
+        fig.tight_layout()
+
+        output_filename = f"{data_prefix}_{model_prefix}_plot_layerwise_f1_{task}.pdf"
+        output_path = os.path.join(output_dir, output_filename)
+        fig.savefig(output_path)
+        plt.close(fig)
+        print(f"Saved plot for task '{task}' to {output_path}")
+
+
+def visualize_self_correction_efficacy(results_dirs, output_dir, data_prefix, model_prefix):
     """
     Visualizes self-correction efficacy (Accuracy Before vs After).
-    Filters files that contain both data_prefix and model_prefix.
+    Aggregated across all results_dirs (seeds).
     """
-    all_files = glob.glob(os.path.join(results_dir, "self_correction_results_*.json"))
-    # Filter files ensuring both prefixes are present in the basename
-    correction_files = [f for f in all_files if data_prefix in os.path.basename(f) and model_prefix in os.path.basename(f)]
-    
     data = []
-    for filepath in correction_files:
-        filename = os.path.basename(filepath)
-        # Extract method name from filename roughly
-        # format: self_correction_results__msg_stronger__source_error_detector_detailed_results_mlp_sing_col_sing_shape_Qwen3-VL-2B-Instruct.json
-        # We can just use the architecture name if possible, or a simplified name
-        
-        name_part = filename.replace("self_correction_results__msg_stronger__source_error_detector_detailed_results_", "")
-        # Try to clean up the name part based on the known prefixes if possible, or just default splitting
-        # The previous logic split by "_sing_col", but that might depend on data_prefix.
-        # Let's try to remove the prefixes from the name to make it cleaner, or just use the whole thing.
-        # For robustness, let's just use what's left after stripping the standard prefix, 
-        # but maybe we want to strip the data/model prefix from the method name for the plot label?
-        # User didn't specify to change label logic, so sticking to original logic but being careful.
-        
-        # Original logic: name_part.split("_sing_col")[0]
-        # Since data_prefix is passed, we might want to split by that if it matches.
-        if data_prefix in name_part:
-             name_part = name_part.split(f"_{data_prefix}")[0]
-        else:
-             # Fallback if the prefix isn't exactly as expected in the string flow
-             pass
-
-        try:
-            with open(filepath, 'r') as f:
-                content = json.load(f)
-            
-            metrics = content.get("metrics", {})
-            acc_before = metrics.get("accuracy_before", 0.0)
-            acc_after = metrics.get("accuracy_after", 0.0)
-            
-            data.append({
-                "Method": name_part,
-                "State": "Before Correction",
-                "Accuracy": acc_before
-            })
-            data.append({
-                "Method": name_part,
-                "State": "After Correction",
-                "Accuracy": acc_after
-            })
-            
-        except Exception as e:
-            print(f"Error reading {filename}: {e}")
-            continue
+    for results_dir in results_dirs:
+        all_files = glob.glob(os.path.join(results_dir, "self_correction_results_*.json"))
+        correction_files = [
+            f for f in all_files
+            if data_prefix in os.path.basename(f) and model_prefix in os.path.basename(f)
+        ]
+        for filepath in correction_files:
+            filename = os.path.basename(filepath)
+            name_part = filename.replace(
+                "self_correction_results__msg_stronger__source_error_detector_detailed_results_", ""
+            )
+            if data_prefix in name_part:
+                name_part = name_part.split(f"_{data_prefix}")[0]
+            try:
+                with open(filepath, 'r') as f:
+                    content = json.load(f)
+                metrics = content.get("metrics", {})
+                data.append({"Method": name_part, "State": "Before Correction", "Accuracy": metrics.get("accuracy_before", 0.0)})
+                data.append({"Method": name_part, "State": "After Correction",  "Accuracy": metrics.get("accuracy_after",  0.0)})
+            except Exception as e:
+                print(f"Error reading {filename}: {e}")
 
     if not data:
-        print(f"No self-correction data found matching prefixes '{data_prefix}' and '{model_prefix}'.")
+        print(f"No self-correction data found matching '{data_prefix}' and '{model_prefix}'.")
         return
 
     df = pd.DataFrame(data)
-    
-    plt.figure(figsize=(10, 6))
-    sns.barplot(data=df, x="Method", y="Accuracy", hue="State", palette=COLOR_PALETTE)
-    
-    plt.title("Self-Correction Efficacy: Accuracy Before vs. After")
-    plt.xlabel("Method / Source")
-    plt.ylabel("Accuracy")
-    plt.ylim(0, 1)
-    plt.legend(title="State")
-    plt.tight_layout()
-    
-    # Output filename with prefixes at the beginning
+    fig, ax = plt.subplots(figsize=(10, 6))
+    sns.barplot(data=df, x="Method", y="Accuracy", hue="State", palette=COLOR_PALETTE, ax=ax)
+    ax.set_title("Self-Correction Efficacy: Accuracy Before vs. After")
+    ax.set_xlabel("Method / Source")
+    ax.set_ylabel("Accuracy")
+    ax.set_ylim(0, 1)
+    ax.legend(title="State")
+    fig.tight_layout()
+
     output_filename = f"{data_prefix}_{model_prefix}_plot_self_correction_efficacy.pdf"
     output_path = os.path.join(output_dir, output_filename)
-    plt.savefig(output_path)
-    plt.close()
+    fig.savefig(output_path)
+    plt.close(fig)
     print(f"Saved self-correction plot to {output_path}")
+
 
 def main():
     parser = argparse.ArgumentParser(description="Visualize probing results.")
-    parser.add_argument("--data_prefix", type=str, required=True, help="Prefix for dataset (e.g., sing_col_sing_shape)")
-    parser.add_argument("--model_prefix", type=str, required=True, help="Prefix for model (e.g., Qwen3-VL-2B-Instruct)")
+    parser.add_argument("--data_prefix", type=str, required=True,
+                        help="Dataset name (e.g., diff_col_sing_shape)")
+    parser.add_argument("--model_prefix", type=str, required=True,
+                        help="Model name (e.g., Qwen3-VL-2B-Instruct)")
+    parser.add_argument("--results_dirs", type=str, nargs="+", required=True,
+                        help="One or more result directories (one per seed). "
+                             "Multiple dirs enable confidence bands.")
+    parser.add_argument("--output_dir", type=str, default=None,
+                        help="Where to save plots (default: first results_dir/visualizations)")
     args = parser.parse_args()
 
-    base_dir = "/workspace/Ahmed/arithmetic-error-probing/arithmetic-error-probing"
-    results_dir = os.path.join(base_dir, "probing_results")
-    output_dir = os.path.join(results_dir, "visualizations")
-    
+    output_dir = args.output_dir or os.path.join(args.results_dirs[0], "visualizations")
     os.makedirs(output_dir, exist_ok=True)
-    
-    print(f"Visualizing Results for Data: {args.data_prefix}, Model: {args.model_prefix}")
-    
-    print("Visualizing Layer-wise Performance...")
-    visualize_layerwise_performance(results_dir, output_dir, args.data_prefix, args.model_prefix)
-    
+
+    print(f"Model: {args.model_prefix}  Dataset: {args.data_prefix} ({abbreviate_dataset(args.data_prefix)})")
+    print(f"Aggregating across {len(args.results_dirs)} result dir(s): {args.results_dirs}")
+
+    print("Visualizing Layer-wise F1...")
+    visualize_layerwise_performance(args.results_dirs, output_dir, args.data_prefix, args.model_prefix)
+
     print("Visualizing Self-Correction Efficacy...")
-    visualize_self_correction_efficacy(results_dir, output_dir, args.data_prefix, args.model_prefix)
-    
+    visualize_self_correction_efficacy(args.results_dirs, output_dir, args.data_prefix, args.model_prefix)
+
     print("Done.")
+
 
 if __name__ == "__main__":
     main()
