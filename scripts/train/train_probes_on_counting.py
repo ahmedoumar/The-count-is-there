@@ -302,6 +302,9 @@ def main():
     parser.add_argument("--activation_dir", type=str, default="generate_response_and_activation", help="Directory containing activations")
     parser.add_argument("--output_dir", type=str, default="probing_results", help="Directory to save trained probes and reports")
     parser.add_argument("--test_size", type=float, default=0.2, help="Fraction of data for test set (default: 0.2). Use 0.5 for CountBench.")
+    parser.add_argument("--patch_aggregation", type=str, default=None,
+                        help="Patch aggregation suffix used when saving activations (e.g. 'mean' or 'last'). "
+                             "If provided, the activation filename is expected to contain this suffix.")
     args = parser.parse_args()
 
     # Set Global Seed
@@ -316,14 +319,22 @@ def main():
     checked_activation_paths = []
     activation_path = None
     model_tag = None
+    # Build filename suffixes to try: with explicit aggregation tag first, then bare fallback
+    agg_suffixes = []
+    if args.patch_aggregation:
+        agg_suffixes.append(f"_{args.patch_aggregation}")
+    agg_suffixes.append("")  # bare name for backward compatibility
     for candidate in model_name_candidates:
-        candidate_path = os.path.join(
-            args.activation_dir, f"{candidate}_{data_name}_hidden_states.pt"
-        )
-        checked_activation_paths.append(candidate_path)
-        if os.path.exists(candidate_path):
-            activation_path = candidate_path
-            model_tag = candidate
+        for agg_suffix in agg_suffixes:
+            candidate_path = os.path.join(
+                args.activation_dir, f"{candidate}_{data_name}{agg_suffix}_hidden_states.pt"
+            )
+            checked_activation_paths.append(candidate_path)
+            if os.path.exists(candidate_path):
+                activation_path = candidate_path
+                model_tag = candidate
+                break
+        if activation_path is not None:
             break
     
     # Base output folder
@@ -350,12 +361,15 @@ def main():
     metadata_path = None
     checked_response_paths = []
     for candidate in unique_in_order([model_tag] + model_name_candidates):
-        candidate_path = os.path.join(
-            args.activation_dir, f"{candidate}_{data_name}_responses.json"
-        )
-        checked_response_paths.append(candidate_path)
-        if os.path.exists(candidate_path):
-            metadata_path = candidate_path
+        for agg_suffix in agg_suffixes:
+            candidate_path = os.path.join(
+                args.activation_dir, f"{candidate}_{data_name}{agg_suffix}_responses.json"
+            )
+            checked_response_paths.append(candidate_path)
+            if os.path.exists(candidate_path):
+                metadata_path = candidate_path
+                break
+        if metadata_path is not None:
             break
     
     if metadata_path is not None:

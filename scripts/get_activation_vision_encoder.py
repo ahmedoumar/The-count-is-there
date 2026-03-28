@@ -145,12 +145,12 @@ def load_qwen_model_and_processor(model_id: str):
 
 
 
-def collect_qwen_vision_activations(model, processor, metadata, data_dir, batch_size):
+def collect_qwen_vision_activations(model, processor, metadata, data_dir, batch_size, patch_aggregation="mean"):
     id_to_hidden = {}
     model_device = get_model_device(model)
     is_qwen3 = "Qwen3" in str(model.__class__.__name__)
 
-    print(f"Processing Qwen samples in batches of {batch_size}...")
+    print(f"Processing Qwen samples in batches of {batch_size} (patch_aggregation={patch_aggregation})...")
     for i in tqdm(range(0, len(metadata), batch_size)):
         batch_items = metadata[i : i + batch_size]
 
@@ -221,10 +221,16 @@ def collect_qwen_vision_activations(model, processor, metadata, data_dir, batch_
             for b_idx, item in enumerate(valid_items):
                 start_idx = start_indices[b_idx]
                 last_idx = last_indices[b_idx]
-                sample_layers = tuple(
-                    acts[layer_idx][start_idx:last_idx+1, :].mean(0).float().numpy()
-                    for layer_idx in range(len(residual_blocks))
-                )
+                if patch_aggregation == "last":
+                    sample_layers = tuple(
+                        acts[layer_idx][last_idx, :].float().numpy()
+                        for layer_idx in range(len(residual_blocks))
+                    )
+                else:  # "mean"
+                    sample_layers = tuple(
+                        acts[layer_idx][start_idx:last_idx+1, :].mean(0).float().numpy()
+                        for layer_idx in range(len(residual_blocks))
+                    )
                 id_to_hidden[item["id"]] = sample_layers
                     
                 
@@ -259,7 +265,7 @@ def collect_qwen_vision_activations(model, processor, metadata, data_dir, batch_
     return id_to_hidden
 
 
-def collect_internvl_vision_activations(model, tokenizer, metadata, data_dir):
+def collect_internvl_vision_activations(model, tokenizer, metadata, data_dir, patch_aggregation="mean"):
     id_to_hidden = {}
     model_device = get_model_device(model)
     pixel_dtype = torch.bfloat16 if model_device.type == "cuda" else torch.float32
@@ -268,7 +274,7 @@ def collect_internvl_vision_activations(model, tokenizer, metadata, data_dir):
     vision_model = model.vision_model
     residual_blocks = vision_model.encoder.layers
 
-    print(f"Processing InternVL samples (sample-by-sample)...")
+    print(f"Processing InternVL samples (sample-by-sample, patch_aggregation={patch_aggregation})...")
     for item in tqdm(metadata):
         image_path = resolve_counting_image_path(item, data_dir)
         if image_path is None:
@@ -300,11 +306,19 @@ def collect_internvl_vision_activations(model, tokenizer, metadata, data_dir):
             for h in handles:
                 h.remove()
 
-            # Last tile is the thumbnail — mean-pool its tokens as the summary activation
-            sample_layers = tuple(
-                acts[layer_idx][-1, :, :].mean(0).float().numpy()
-                for layer_idx in range(len(residual_blocks))
-            )
+            # Last tile is the thumbnail; aggregate its tokens per the chosen strategy
+            if patch_aggregation == "last":
+                # Take only the last token position of the last tile
+                sample_layers = tuple(
+                    acts[layer_idx][-1, -1, :].float().numpy()
+                    for layer_idx in range(len(residual_blocks))
+                )
+            else:  # "mean"
+                # Mean-pool all tokens of the last tile
+                sample_layers = tuple(
+                    acts[layer_idx][-1, :, :].mean(0).float().numpy()
+                    for layer_idx in range(len(residual_blocks))
+                )
             id_to_hidden[item["id"]] = sample_layers
 
             # Get model response
@@ -344,6 +358,19 @@ def main():
     parser.add_argument("--batch_size", type=int, default=16, help="Batch size")
     parser.add_argument("--seed", type=int, default=42, help="Random seed")
     parser.add_argument(
+        "--patch_aggregation",
+        type=str,
+        default="mean",
+        choices=["mean", "last"],
+        help=(
+            "How to aggregate image patches into a single vector per layer. "
+            "For Qwen: operates over all patches of the image. "
+            "For InternVL: operates over tokens of the last tile (thumbnail). "
+            "'mean' averages all tokens (default). "
+            "'last' takes only the last token position."
+        ),
+    )
+    parser.add_argument(
         "--output_dir",
         type=str,
         default="generate_response_and_activation",
@@ -382,6 +409,7 @@ def main():
                 metadata=metadata,
                 data_dir=args.data_dir,
                 batch_size=args.batch_size,
+                patch_aggregation=args.patch_aggregation,
             )
         else:  # MODEL_FAMILY_INTERNVL
             model, tokenizer = load_internvl_model_and_tokenizer(args.model_id)
@@ -390,6 +418,7 @@ def main():
                 tokenizer=tokenizer,
                 metadata=metadata,
                 data_dir=args.data_dir,
+                patch_aggregation=args.patch_aggregation,
             )
     except Exception as exc:
         print(f"Failed to load or run model: {exc}")
@@ -398,12 +427,12 @@ def main():
     model_tag = normalize_model_tag(args.model_id)
     dataset_name_slug = os.path.basename(os.path.normpath(args.data_dir))
 
-    output_path = os.path.join(args.output_dir, f"{model_tag}_{dataset_name_slug}_hidden_states.pt")
+    output_path = os.path.join(args.output_dir, f"{model_tag}_{dataset_name_slug}_{args.patch_aggregation}_hidden_states.pt")
     torch.save(id_to_hidden, output_path)
     print(f"Saved VISION hidden states ({len(id_to_hidden)} samples) to {output_path}")
 
     ## save model responses in metadata as well for convenience
-    response_path = os.path.join(args.output_dir, f"{model_tag}_{dataset_name_slug}_responses.json")
+    response_path = os.path.join(args.output_dir, f"{model_tag}_{dataset_name_slug}_{args.patch_aggregation}_responses.json")
     with open(response_path, "w") as f:
         json.dump(metadata, f, indent=2)
     print(f"Saved responses to {response_path}")

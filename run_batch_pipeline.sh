@@ -2,22 +2,43 @@
 set -euo pipefail
 
 # Usage:
-#   ./run_batch_pipeline.sh <MODEL_ID> [--vision]
+#   ./run_batch_pipeline.sh <MODEL_ID> [--vision] [--patch-aggregation mean|last]
 # Example:
 #   ./run_batch_pipeline.sh Qwen/Qwen3-VL-2B-Instruct
 #   ./run_batch_pipeline.sh Qwen/Qwen3-VL-2B-Instruct --vision
-if [ "$#" -lt 1 ] || [ "$#" -gt 2 ]; then
-    echo "Usage: $0 <MODEL_ID> [--vision]"
+#   ./run_batch_pipeline.sh Qwen/Qwen3-VL-2B-Instruct --vision --patch-aggregation last
+if [ "$#" -lt 1 ]; then
+    echo "Usage: $0 <MODEL_ID> [--vision] [--patch-aggregation mean|last]"
     echo "Example: $0 Qwen/Qwen3-VL-2B-Instruct"
     echo "         $0 Qwen/Qwen3-VL-2B-Instruct --vision"
+    echo "         $0 Qwen/Qwen3-VL-2B-Instruct --vision --patch-aggregation last"
     exit 1
 fi
 
 MODEL_ID="$1"
+shift
+
 PIPELINE_SCRIPT="./run_pipeline.sh"
-if [ "${2:-}" == "--vision" ]; then
-    PIPELINE_SCRIPT="./run_pipeline_vision.sh"
-fi
+PATCH_AGGREGATION="mean"
+USE_VISION=false
+
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --vision)
+            PIPELINE_SCRIPT="./run_pipeline_vision.sh"
+            USE_VISION=true
+            shift
+            ;;
+        --patch-aggregation)
+            PATCH_AGGREGATION="$2"
+            shift 2
+            ;;
+        *)
+            echo "Unknown argument: $1"
+            exit 1
+            ;;
+    esac
+done
 MODEL_NAME=$(basename "$MODEL_ID")
 SEEDS=(6 24 42)
 DATASETS=(diff_col_sing_shape diff_col_diff_shape sing_col_diff_shape sing_col_sing_shape)
@@ -29,6 +50,7 @@ echo "      Running Batch Pipeline Jobs       "
 echo "========================================"
 echo "Model: $MODEL_ID"
 echo "Pipeline: $PIPELINE_SCRIPT"
+echo "Patch Aggregation: $PATCH_AGGREGATION"
 echo "Seeds (outer loop): ${SEEDS[*]}"
 echo "Datasets (inner loop): ${DATASETS[*]}"
 
@@ -36,7 +58,7 @@ for SEED in "${SEEDS[@]}"; do
     for DATASET in "${DATASETS[@]}"; do
         echo ""
         echo "[$(date)] START seed=$SEED dataset=$DATASET"
-        "$PIPELINE_SCRIPT" "$MODEL_ID" "$DATASET" "$SEED"
+        "$PIPELINE_SCRIPT" "$MODEL_ID" "$DATASET" "$SEED" "$PATCH_AGGREGATION"
         echo "[$(date)] END   seed=$SEED dataset=$DATASET"
     done
 done
@@ -50,7 +72,7 @@ echo "   Generating Aggregated Visualizations "
 echo "========================================"
 
 SUFFIX=""
-if [ "${2:-}" == "--vision" ]; then
+if [ "$USE_VISION" == "true" ]; then
     SUFFIX="VISION_"
 fi
 
@@ -58,7 +80,7 @@ for DATASET in "${DATASETS[@]}"; do
     # Collect result dirs for all seeds for this dataset
     SEED_DIRS=()
     for SEED in "${SEEDS[@]}"; do
-        DIR="probing_results_${SUFFIX}SEED_${SEED}_${MODEL_NAME}_${DATASET}"
+        DIR="probing_results_${SUFFIX}SEED_${SEED}_${MODEL_NAME}_${DATASET}_${PATCH_AGGREGATION}"
         if [ -d "$DIR" ]; then
             SEED_DIRS+=("$DIR")
         fi
@@ -69,7 +91,7 @@ for DATASET in "${DATASETS[@]}"; do
         continue
     fi
 
-    VIZ_OUTPUT_DIR="visualizations_${SUFFIX}${MODEL_NAME}_${DATASET}"
+    VIZ_OUTPUT_DIR="visualizations_${SUFFIX}${MODEL_NAME}_${DATASET}_${PATCH_AGGREGATION}"
     mkdir -p "$VIZ_OUTPUT_DIR"
     echo "[$(date)] Visualizing dataset=$DATASET using ${#SEED_DIRS[@]} seed dir(s)..."
     python3 -u scripts/visualize_probing_results.py \
@@ -91,7 +113,7 @@ echo "========================================"
 ALL_DIRS=()
 for SEED in "${SEEDS[@]}"; do
     for DATASET in "${DATASETS[@]}"; do
-        DIR="probing_results_${SUFFIX}SEED_${SEED}_${MODEL_NAME}_${DATASET}"
+        DIR="probing_results_${SUFFIX}SEED_${SEED}_${MODEL_NAME}_${DATASET}_${PATCH_AGGREGATION}"
         if [ -d "$DIR" ]; then
             ALL_DIRS+=("$DIR")
         fi
@@ -99,7 +121,7 @@ for SEED in "${SEEDS[@]}"; do
 done
 
 if [ "${#ALL_DIRS[@]}" -gt 0 ]; then
-    AGG_OUTPUT_DIR="aggregated_visualizations_${SUFFIX}${MODEL_NAME}"
+    AGG_OUTPUT_DIR="aggregated_visualizations_${SUFFIX}${MODEL_NAME}_${PATCH_AGGREGATION}"
     mkdir -p "$AGG_OUTPUT_DIR"
 
     # Per-dataset aggregated plots (3 seeds → confidence bands per dataset)
