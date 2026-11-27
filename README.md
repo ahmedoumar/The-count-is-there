@@ -4,11 +4,13 @@ Code for **"The Count Is There, but Misaligned: Understanding and Correcting Cou
 
 [[Paper (arXiv)](https://arxiv.org/abs/2607.09544)]
 
-We probe the hidden states of vision-language models on counting tasks, show that the correct count is often linearly decodable even when the model's answer is wrong, and use probe-based error detectors to trigger self-correction.
-
 <p align="center">
   <img src="assets/figure1.png" alt="Overview: representation analysis, causal intervention, and detector-guided self-correction" width="100%">
 </p>
+
+## Abstract
+
+Despite strong performance on many multimodal tasks, vision-language models (VLMs) still struggle with basic object counting. We investigate whether this reflects missing internal knowledge or a gap between internal representations and verbalized outputs. Training simple probes on activations from four VLMs across five counting datasets reveals that non-linear probes can reliably decode ground-truth counts, generated counts, and error labels with different layer-wise profiles. An adapted probe-weight subspace analysis finds low similarity between ground-truth- and output-supervised readouts for several probe families, consistent with a readout subspace misalignment hypothesis. We further validate our findings using a causal steering intervention, proving that strengthening the direction of count-identified probes does improve model counting performance. Motivated by this result, we propose a detector-guided self-correction method that selectively re-prompts the model only when an internal error detector predicts failure. This simple inference-time intervention improves counting accuracy by up to 15.6 percentage points, without any parameter updates. Our results support activation-based error probing as both a practical tool for improving VLM counting and a mechanistic lens on the gap between internal knowledge and model outputs.
 
 ## Results
 
