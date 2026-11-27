@@ -6,6 +6,51 @@ Code for **"The Count Is There, but Misaligned: Understanding and Correcting Cou
 
 We probe the hidden states of vision-language models on counting tasks, show that the correct count is often linearly decodable even when the model's answer is wrong, and use probe-based error detectors to trigger self-correction.
 
+<p align="center">
+  <img src="assets/overview.png" alt="Overview: representation analysis, causal intervention, and detector-guided self-correction" width="100%">
+</p>
+
+## Results
+
+**The correct count is encoded, but misaligned with the output.** Probes trained on the ground-truth count and on the model's output count learn weakly overlapping weight subspaces (low SVCCA), especially in smaller models and deeper layers.
+
+<p align="center">
+  <img src="assets/svcca_depth.png" alt="Same-layer weight-SVCCA between ground-truth and output count probes across relative layer depth" width="80%">
+</p>
+
+**Steering along the probe-derived direction can causally improve counting.** For InternVL2-1B, steering beats a random-direction baseline. How much it helps depends on the dataset and on the steering strength α.
+
+<p align="center">
+  <img src="assets/causal_steering.png" alt="Causal steering accuracy versus steering strength alpha for InternVL2-1B on four synthetic datasets" width="70%">
+</p>
+
+**Detector-guided self-correction improves accuracy for every model and dataset.** Mean counting accuracy (%) over 3 seeds and 4 detectors (paper, Table 1). *Always Repr.* re-prompts every sample; *Random-K* re-prompts a random subset of the same size as the detector's; *Ours* re-prompts only when the error detector flags a likely error. Δ = Ours − Raw (pp). ↓ marks results below Raw.
+
+| Dataset | Model | Raw | Always Repr. | Random-K | Ours (Δ) |
+|---|---|---:|---:|---:|---:|
+| DC-DS | InternVL2-1B | 26.50 | 23.50 ↓ | 23.97 ↓ | **31.80** (+5.31) |
+| | InternVL2-4B | 34.62 | 50.85 | 45.73 | **50.21** (+15.60) |
+| | Qwen3-VL-2B | 71.51 | 71.51 | 71.69 | **72.04** (+0.53) |
+| | Qwen3-VL-8B | 79.34 | 84.33 | 80.31 | **83.76** (+4.42) |
+| DC-SS | InternVL2-1B | 29.77 | 28.21 ↓ | 28.45 ↓ | **35.43** (+5.66) |
+| | InternVL2-4B | 39.89 | 44.16 | 43.02 | **43.95** (+4.06) |
+| | Qwen3-VL-2B | 71.94 | 72.93 | 72.65 | **72.83** (+0.89) |
+| | Qwen3-VL-8B | 92.31 | 94.44 | 92.59 | **94.41** (+2.10) |
+| SC-DS | InternVL2-1B | 24.22 | 24.22 | 23.50 ↓ | **30.88** (+6.66) |
+| | InternVL2-4B | 43.02 | 47.58 | 46.79 | **50.61** (+7.59) |
+| | Qwen3-VL-2B | 61.40 | 62.11 | 61.18 ↓ | **62.46** (+1.07) |
+| | Qwen3-VL-8B | 66.95 | 77.49 | 71.94 | **77.49** (+10.54) |
+| SC-SS | InternVL2-1B | 23.65 | 30.48 | 28.77 | **35.11** (+11.47) |
+| | InternVL2-4B | 39.74 | 44.73 | 43.20 | **45.37** (+5.63) |
+| | Qwen3-VL-2B | 69.80 | 70.94 | 70.48 | **71.62** (+1.82) |
+| | Qwen3-VL-8B | 90.60 | 92.17 | 90.92 | **92.59** (+1.99) |
+| CountBench | InternVL2-1B | 40.15 | 49.24 | 46.78 | **46.97** (+6.82) |
+| | InternVL2-4B | 51.33 | 54.73 | 51.66 | **55.11** (+3.79) |
+| | Qwen3-VL-2B | 72.92 | 78.79 | 73.67 | **79.31** (+6.39) |
+| | Qwen3-VL-8B | 79.92 | 89.02 | 81.11 | **88.59** (+8.66) |
+
+DC/SC = different/single color; DS/SS = different/single shape.
+
 ## Setup
 
 Python 3.11. Pinned versions are in `requirements.txt`.
