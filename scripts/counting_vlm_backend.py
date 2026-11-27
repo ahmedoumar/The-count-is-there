@@ -716,7 +716,7 @@ def load_internvl_model_and_tokenizer(model_id):
 
     # InternVL2-4B's remote code needed a GenerationMixin fix for transformers>=4.52.
     # Use fixed revision by default, while allowing override via env var.
-    revision = None
+    revision = os.environ.get("INTERNVL_REVISION")
     if "OpenGVLab/InternVL2-4B" in model_id:
         revision = os.environ.get("INTERNVL2_4B_REVISION", INTERNVL2_4B_GENERATE_FIX_REVISION)
 
@@ -776,9 +776,13 @@ def load_internvl_model_and_tokenizer(model_id):
     if not hasattr(tokenizer, "clean_up_tokenization"):
         tokenizer.clean_up_tokenization = _clean_up_tokenization_text
     ensure_language_model_generate(model)
-    _ensure_dynamic_cache_seen_tokens()
-    _patch_internvl_phi3_for_transformers5(model)
-    _patch_internvl_internlm2_for_transformers5(model)
+    # Apply the Transformers 5 generation/cache shims only on that runtime.
+    # The original 4.x generation path must retain its native prompt handling.
+    import transformers
+    if int(transformers.__version__.split(".")[0]) >= 5:
+        _ensure_dynamic_cache_seen_tokens()
+        _patch_internvl_phi3_for_transformers5(model)
+        _patch_internvl_internlm2_for_transformers5(model)
 
     # Suppress noisy logging error from transformers' AttentionMaskConverter
     # deprecation warning (bug: logger.warning_once(msg, FutureWarning) with bad formatting).
@@ -864,6 +868,14 @@ def resolve_transformer_layers(model):
 
 
 def resolve_embedding_module(model):
+    # InternLM names this module tok_embeddings rather than embed_tokens.
+    # Prefer the language backbone's public accessor to avoid a zero placeholder.
+    language_model = getattr(model, "language_model", None)
+    getter = getattr(language_model, "get_input_embeddings", None)
+    if callable(getter):
+        embedding = getter()
+        if isinstance(embedding, torch.nn.Module):
+            return embedding
     candidates = [
         "model.embed_tokens",
         "model.model.embed_tokens",

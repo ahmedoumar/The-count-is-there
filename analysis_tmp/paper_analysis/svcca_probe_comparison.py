@@ -1,20 +1,18 @@
 """
-SVCCA Probe Comparison: gt_probe vs output_probe
-=================================================
-Measures how aligned the representations learned by `gt_probe` (supervised on
-ground-truth counts) and `output_probe` (supervised on model answers) are, using
-Singular Vector CCA (SVCCA).
+Probe weight-subspace comparison: gt_probe vs output_probe
+===========================================================
+Measures alignment between the weight row spaces of ``gt_probe`` (supervised on
+ground-truth counts) and ``output_probe`` (supervised on model answers).
 
-SVCCA pipeline per probe-type per seed/model/dataset:
-  1. Extract weight matrices W_gt and W_out from trained probe .pt files.
-  2. SVD-truncate each to its top-k singular vectors.
-  3. Run CCA between the truncated bases.
-  4. Report mean CCA correlation = the SVCCA similarity score ∈ [0, 1].
-     - Score ≈ 1 → both probes read the same subspace (model's answer reflects its count knowledge)
-     - Score ≈ 0 → probes diverge (internal count representation ≠ output decision subspace)
+Weight-subspace pipeline per probe type, seed, model, and dataset:
+  1. Extract weight matrices W_gt and W_out from trained probe checkpoints.
+  2. Remove the common-class shift from multinomial-logistic weights.
+  3. Retain up to k numerically nonzero right singular vectors.
+  4. Report the mean cosine of the principal angles between those bases.
 
-Also runs SVCCA on activation projections (W_gt @ X, W_out @ X) for a
-sample-level view.
+This weight metric is not statistical CCA or activation SVCCA. The historical
+``weight_svcca`` CSV field is retained for compatibility. The optional
+activation-projection calculation remains a separate metric.
 
 Usage:
     python analysis_tmp/paper_analysis/svcca_probe_comparison.py --results_dir arithmetic-error-probing/probing_results_SEED_42
@@ -24,6 +22,7 @@ Usage:
 
 import argparse
 import csv
+import json
 import os
 import re
 import sys
@@ -32,12 +31,23 @@ from pathlib import Path
 
 import numpy as np
 import torch
+from dataset_config import (
+    DATASET_LABELS as SHARED_DATASET_LABELS,
+    DEFAULT_ANALYSIS_DATASETS,
+    SUPPORTED_DATASETS,
+    dataset_regex_fragment,
+    discover_seed_result_dirs,
+    resolve_datasets,
+)
 
 # ── path setup ───────────────────────────────────────────────────────────────
 _SCRIPT_DIR = Path(__file__).resolve().parent
 _REPO_ROOT = _SCRIPT_DIR.parents[1]
 _PKG_DIR = _REPO_ROOT / "arithmetic-error-probing"
+_SCRIPTS_DIR = _REPO_ROOT / "scripts"
 _ANALYSIS_DIR = _SCRIPT_DIR
+if str(_SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPTS_DIR))
 if str(_PKG_DIR) not in sys.path:
     sys.path.insert(0, str(_PKG_DIR))
 
@@ -49,29 +59,7 @@ PROBE_LABELS = {
     "mlp": "MLP",
     "circular": "Circ",
 }
-DATASET_LABELS = {
-    "diff_col_diff_shape": "DC-DS",
-    "diff_col_sing_shape": "DC-SS",
-    "sing_col_diff_shape": "SC-DS",
-    "sing_col_sing_shape": "SC-SS",
-}
-
-# Regex to parse probe filenames:
-#   {probe_type}_{dataset}_{model}_{gt|output}_probe_best_layer_{N}.pt
-# Dataset names are known: diff_col_diff_shape, diff_col_sing_shape,
-# sing_col_diff_shape, sing_col_sing_shape
-_KNOWN_DATASETS = (
-    "diff_col_diff_shape",
-    "diff_col_sing_shape",
-    "sing_col_diff_shape",
-    "sing_col_sing_shape",
-)
-_PROBE_RE = re.compile(
-    r"^(?P<probe_type>linear|mlp|logistic|circular)"
-    r"_(?P<dataset>diff_col_diff_shape|diff_col_sing_shape|sing_col_diff_shape|sing_col_sing_shape)"
-    r"_(?P<model>.+?)"
-    r"_(?P<supervision>gt|output)_probe_best_layer_(?P<layer>\d+)\.pt$"
-)
+DATASET_LABELS = dict(SHARED_DATASET_LABELS)
 
 
 def _probe_label(name: str) -> str:
@@ -122,57 +110,109 @@ def extract_weight_matrix(probe) -> np.ndarray:
     raise ValueError(f"Cannot extract weight matrix from probe class '{cls}'")
 
 
-# ── SVCCA core ────────────────────────────────────────────────────────────────
+def preprocess_weight_matrix(W: np.ndarray, probe_type: str) -> tuple[np.ndarray, str]:
+    """Return a float64 matrix with architecture-specific invariances removed."""
+    W = np.asarray(W, dtype=np.float64)
+    if probe_type == "logistic":
+        # A common vector added to every softmax class is non-identifiable.
+        return W - W.mean(axis=0, keepdims=True), "class_mean_centered"
+    return W, "none"
 
-def _svd_truncate(M: np.ndarray, k: int) -> np.ndarray:
-    """Return top-k right singular vectors of M as an orthonormal basis.
+
+# ── Weight-subspace core ─────────────────────────────────────────────────────
+
+def _svd_basis(M: np.ndarray, k: int) -> dict:
+    """Compute a numerically ranked top-k right-singular-vector basis.
 
     M shape: [rows, features]
-    Returns: [features, k] — orthonormal basis spanning the top-k variance directions of M.
+    The numerical-rank tolerance follows ``numpy.linalg.matrix_rank``. No
+    architecture-independent ``rank - 1`` reduction is applied.
     """
-    k = min(k, min(M.shape) - 1)
+    M = np.asarray(M, dtype=np.float64)
+    if M.ndim != 2 or min(M.shape) < 1:
+        raise ValueError(f"Expected a non-empty 2-D matrix, got shape {M.shape}.")
     if k < 1:
-        k = 1
-    _, _, Vt = np.linalg.svd(M, full_matrices=False)
-    return Vt[:k].T  # [features, k]
+        raise ValueError(f"k must be positive, got {k}.")
+    if not np.isfinite(M).all():
+        raise ValueError("Weight matrix contains NaN or infinite values.")
+
+    _, singular_values, Vt = np.linalg.svd(M, full_matrices=False)
+    if singular_values.size == 0 or singular_values[0] == 0.0:
+        numerical_rank = 0
+        tolerance = 0.0
+    else:
+        tolerance = max(M.shape) * np.finfo(np.float64).eps * singular_values[0]
+        numerical_rank = int(np.sum(singular_values > tolerance))
+
+    k_used = min(int(k), numerical_rank)
+    return {
+        "basis": Vt[:k_used].T,
+        "singular_values": singular_values,
+        "numerical_rank": numerical_rank,
+        "rank_tolerance": float(tolerance),
+        "k_used": k_used,
+    }
+
+
+def _svd_truncate(M: np.ndarray, k: int) -> np.ndarray:
+    """Return the numerically ranked top-k right singular vectors of ``M``."""
+    return _svd_basis(M, k)["basis"]
 
 
 def svcca_similarity(A: np.ndarray, B: np.ndarray, k: int = 20) -> dict:
-    """Compute SVCCA similarity between two weight matrices — fast closed-form version.
+    """Compute mean principal-angle cosine between two weight row spaces.
 
     A, B: [out_dim, in_dim] — rows are directions in representation space.
 
-    After SVD-truncating both matrices to their top-k directions, CCA reduces to
-    computing the SVD of the cross-covariance matrix V_A^T @ V_B. Its singular
-    values are exactly the canonical correlations. This is O(d*k^2) with no
-    iteration, making it fast for high-dimensional weight matrices.
+    After retaining up to ``k`` numerically nonzero right singular vectors, the
+    singular values of ``V_A.T @ V_B`` are the cosines of the subspaces'
+    principal angles. This is not statistical CCA or activation SVCCA.
 
     Returns dict with mean_corr, all_corrs, k_used.
     """
-    Va = _svd_truncate(A, k)  # [d, k]
-    Vb = _svd_truncate(B, k)  # [d, k]
+    svd_a = _svd_basis(A, k)
+    svd_b = _svd_basis(B, k)
+    Va = svd_a["basis"]  # [d, k]
+    Vb = svd_b["basis"]  # [d, k]
 
     k_actual = min(Va.shape[1], Vb.shape[1])
     Va = Va[:, :k_actual]
     Vb = Vb[:, :k_actual]
 
     if k_actual < 1:
-        return {"mean_corr": float("nan"), "all_corrs": [], "k_used": k_actual}
+        return {
+            "mean_corr": float("nan"),
+            "all_corrs": [],
+            "k_used": k_actual,
+            "a_svd": svd_a,
+            "b_svd": svd_b,
+        }
 
     try:
-        # Cross-covariance of the two orthonormal bases in representation space
+        # Cross-Gram matrix of the two orthonormal bases in representation space.
         cross_cov = Va.T @ Vb  # [k, k]
-        # Singular values of cross-covariance = canonical correlations ∈ [0, 1]
+        # Its singular values are cosines of the subspaces' principal angles.
         sv = np.linalg.svd(cross_cov, compute_uv=False)
-        # Clip to valid range (numerical noise can push slightly above 1)
+        if np.any(sv > 1.0 + 1e-10):
+            raise ValueError(f"Principal-angle cosine exceeded 1: max={sv.max():.12g}")
+        # Clip only floating-point noise at the mathematical boundary.
         sv = np.clip(sv, 0.0, 1.0).tolist()
         return {
             "mean_corr": float(np.mean(sv)),
             "all_corrs": [float(s) for s in sv],
             "k_used": k_actual,
+            "a_svd": svd_a,
+            "b_svd": svd_b,
         }
     except Exception as e:
-        return {"mean_corr": float("nan"), "all_corrs": [], "k_used": k_actual, "error": str(e)}
+        return {
+            "mean_corr": float("nan"),
+            "all_corrs": [],
+            "k_used": k_actual,
+            "a_svd": svd_a,
+            "b_svd": svd_b,
+            "error": str(e),
+        }
 
 
 def svcca_on_projections(
@@ -221,13 +261,23 @@ def svcca_on_projections(
 
 # ── probe discovery ───────────────────────────────────────────────────────────
 
-def discover_probe_pairs(results_dir: Path, probe_type_filter=None):
+def build_probe_regex(datasets: list[str]) -> re.Pattern[str]:
+    dataset_fragment = dataset_regex_fragment(datasets)
+    return re.compile(
+        r"^(?P<probe_type>linear|mlp|logistic|circular)"
+        rf"_(?P<dataset>{dataset_fragment})"
+        r"_(?P<model>.+?)"
+        r"_(?P<supervision>gt|output)_probe_best_layer_(?P<layer>\d+)\.pt$"
+    )
+
+
+def discover_probe_pairs(results_dir: Path, probe_re: re.Pattern[str], probe_type_filter=None):
     """Return list of (gt_path, out_path, meta_dict) for matched gt/output probe pairs."""
     pairs = []
     # Build index: (probe_type, dataset, model, layer) → path
     index = {}
     for f in sorted(results_dir.iterdir()):
-        m = _PROBE_RE.match(f.name)
+        m = probe_re.match(f.name)
         if m is None:
             continue
         pt = m.group("probe_type")
@@ -265,6 +315,7 @@ def _find_activation_file(results_dir: Path, model: str, dataset: str) -> Path |
     """Locate the hidden_states .pt file for a given model+dataset combination."""
     candidates = [
         results_dir / f"{model}_{dataset}_hidden_states.pt",
+        _REPO_ROOT / "scripts" / "generate_response_and_activation" / f"{model}_{dataset}_hidden_states.pt",
         _PKG_DIR / "generate_response_and_activation" / f"{model}_{dataset}_hidden_states.pt",
     ]
     for c in candidates:
@@ -297,7 +348,7 @@ def load_activations_matrix(act_path: Path, layer_idx: int) -> np.ndarray | None
 # ── main analysis ─────────────────────────────────────────────────────────────
 
 def analyse_pair(pair: dict, k: int = 20, with_activations: bool = True) -> dict:
-    """Run both weight-space and activation-space SVCCA for one probe pair."""
+    """Run weight-subspace and optional activation analyses for one probe pair."""
     result = {
         "seed": pair["seed"],
         "model": pair["model"],
@@ -306,6 +357,9 @@ def analyse_pair(pair: dict, k: int = 20, with_activations: bool = True) -> dict
         "gt_layer": pair["gt_layer"],
         "out_layer": pair["out_layer"],
         "same_layer": pair["gt_layer"] == pair["out_layer"],
+        "requested_k": k,
+        "gt_checkpoint": str(pair["gt_path"]),
+        "out_checkpoint": str(pair["out_path"]),
     }
 
     try:
@@ -315,13 +369,34 @@ def analyse_pair(pair: dict, k: int = 20, with_activations: bool = True) -> dict
         result["error"] = str(e)
         return result
 
-    W_gt = extract_weight_matrix(probe_gt)
-    W_out = extract_weight_matrix(probe_out)
+    W_gt, gt_preprocessing = preprocess_weight_matrix(
+        extract_weight_matrix(probe_gt), pair["probe_type"]
+    )
+    W_out, out_preprocessing = preprocess_weight_matrix(
+        extract_weight_matrix(probe_out), pair["probe_type"]
+    )
+    result["weight_preprocessing"] = gt_preprocessing
+    if gt_preprocessing != out_preprocessing:
+        result["error"] = "Mismatched weight preprocessing between probe pair."
+        return result
 
-    # ── weight-space SVCCA ────────────────────────────────────────────────────
+    # ── weight-subspace principal-angle similarity ───────────────────────────
     ws = svcca_similarity(W_gt, W_out, k=k)
     result["weight_svcca"] = ws["mean_corr"]
     result["weight_svcca_k"] = ws["k_used"]
+    result["weight_all_corrs"] = json.dumps(ws["all_corrs"], separators=(",", ":"))
+    result["gt_numerical_rank"] = ws["a_svd"]["numerical_rank"]
+    result["out_numerical_rank"] = ws["b_svd"]["numerical_rank"]
+    result["gt_rank_tolerance"] = ws["a_svd"]["rank_tolerance"]
+    result["out_rank_tolerance"] = ws["b_svd"]["rank_tolerance"]
+    result["gt_singular_values"] = json.dumps(
+        ws["a_svd"]["singular_values"].tolist(), separators=(",", ":")
+    )
+    result["out_singular_values"] = json.dumps(
+        ws["b_svd"]["singular_values"].tolist(), separators=(",", ":")
+    )
+    if "error" in ws:
+        result["error"] = ws["error"]
 
     # ── activation-space SVCCA (uses gt_layer activations) ───────────────────
     if with_activations:
@@ -346,26 +421,18 @@ def analyse_pair(pair: dict, k: int = 20, with_activations: bool = True) -> dict
         else:
             result["activ_svcca"] = float("nan")
             result["activ_svcca_note"] = "no_activation_file"
+    else:
+        result["activ_svcca"] = float("nan")
+        result["activ_svcca_k"] = float("nan")
+        result["activ_svcca_note"] = "disabled"
 
     return result
-
-
-def interpret_score(score: float) -> str:
-    if np.isnan(score):
-        return "N/A"
-    if score > 0.8:
-        return "HIGH (probes read same subspace)"
-    if score > 0.5:
-        return "MODERATE"
-    if score > 0.2:
-        return "LOW"
-    return "VERY LOW (probes diverge strongly)"
 
 
 # ── CLI ───────────────────────────────────────────────────────────────────────
 
 def main():
-    parser = argparse.ArgumentParser(description="SVCCA comparison of gt_probe vs output_probe")
+    parser = argparse.ArgumentParser(description="Weight-subspace comparison of gt_probe vs output_probe")
     parser.add_argument(
         "--results_dir", type=str, default="",
         help="Path to a single probing_results_SEED_* directory."
@@ -380,28 +447,47 @@ def main():
     )
     parser.add_argument(
         "--k", type=int, default=20,
-        help="Number of SVCCA components (default: 20)."
+        help="Maximum number of weight-subspace components (default: 20)."
     )
     parser.add_argument(
         "--no_activations", action="store_true",
-        help="Skip activation-projection SVCCA (faster, weight-space only)."
+        help="Skip the separate activation-projection analysis (weight space only)."
     )
     parser.add_argument(
         "--output_csv", type=str, default="",
         help="Optional path to save results CSV."
     )
+    parser.add_argument(
+        "--datasets",
+        type=str,
+        nargs="+",
+        choices=list(SUPPORTED_DATASETS),
+        default=None,
+        help="Dataset subset to include. Default: the four synthetic datasets.",
+    )
     args = parser.parse_args()
+    selected_datasets = resolve_datasets(args.datasets, default=DEFAULT_ANALYSIS_DATASETS)
+    probe_re = build_probe_regex(selected_datasets)
 
     # Collect results directories
     if args.all_seeds:
-        results_dirs = sorted(_PKG_DIR.glob("probing_results_SEED_*"))
+        results_dirs = discover_seed_result_dirs(
+            [
+                _REPO_ROOT / "scripts",
+                Path.cwd(),
+                _PKG_DIR,
+            ]
+        )
     elif args.results_dir:
         results_dirs = [Path(args.results_dir)]
     else:
-        # Default: look in CWD and package root
-        candidates = list(Path.cwd().glob("probing_results_SEED_*")) + \
-                     list(_PKG_DIR.glob("probing_results_SEED_*"))
-        results_dirs = sorted(set(candidates))
+        results_dirs = discover_seed_result_dirs(
+            [
+                _REPO_ROOT / "scripts",
+                Path.cwd(),
+                _PKG_DIR,
+            ]
+        )
 
     if not results_dirs:
         print("[ERROR] No probing_results_SEED_* directories found.")
@@ -409,7 +495,7 @@ def main():
 
     all_pairs = []
     for rd in results_dirs:
-        pairs = discover_probe_pairs(rd, probe_type_filter=args.probe_type)
+        pairs = discover_probe_pairs(rd, probe_re, probe_type_filter=args.probe_type)
         all_pairs.extend(pairs)
 
     if not all_pairs:
@@ -418,8 +504,8 @@ def main():
 
     print(f"\nFound {len(all_pairs)} probe pairs across {len(results_dirs)} seed dir(s).\n")
     print(f"{'Seed':>5} {'Model':<30} {'Dataset':<8} {'Probe':>5} "
-          f"{'GT_L':>5} {'Out_L':>5} {'W-SVCCA':>9} {'A-SVCCA':>9} {'Interpretation'}")
-    print("-" * 120)
+          f"{'GT_L':>5} {'Out_L':>5} {'k':>3} {'W-SUBSPACE':>11} {'A-SVCCA':>9}")
+    print("-" * 105)
 
     all_results = []
     for pair in all_pairs:
@@ -434,13 +520,12 @@ def main():
 
         print(
             f"{r['seed']:>5} {r['model']:<30} {_dataset_label(r['dataset']):<8} {_probe_label(r['probe_type']):>5} "
-            f"{r['gt_layer']:>5} {r['out_layer']:>5} {w_str:>9} {a_str:>9}  "
-            f"{interpret_score(w_score)}"
+            f"{r['gt_layer']:>5} {r['out_layer']:>5} {r.get('weight_svcca_k', 0):>3} {w_str:>11} {a_str:>9}"
         )
 
     # ── summary statistics ────────────────────────────────────────────────────
     print("\n" + "=" * 80)
-    print("SVCCA SUMMARY (weight-space)")
+    print("WEIGHT-SUBSPACE PRINCIPAL-ANGLE SUMMARY")
     print("=" * 80)
 
     for pt in PROBE_TYPES:
@@ -455,7 +540,7 @@ def main():
     all_w = [r["weight_svcca"] for r in all_results if np.isfinite(r.get("weight_svcca", float("nan")))]
     all_a = [r["activ_svcca"] for r in all_results if np.isfinite(r.get("activ_svcca", float("nan")))]
     if all_w:
-        print(f"  Overall weight-SVCCA:     mean={np.mean(all_w):.3f}  std={np.std(all_w):.3f}")
+        print(f"  Overall weight-subspace:  mean={np.mean(all_w):.3f}  std={np.std(all_w):.3f}")
     if all_a:
         print(f"  Overall activation-SVCCA: mean={np.mean(all_a):.3f}  std={np.std(all_a):.3f}")
 
@@ -468,29 +553,50 @@ def main():
     if diff_layer_w:
         print(f"  [Diff best-layer]  n={len(diff_layer_w)}  mean={np.mean(diff_layer_w):.3f}")
 
-    print()
-    print("Interpretation guide:")
-    print("  >0.8  HIGH      → gt_probe and output_probe read the same representational subspace.")
-    print("         The model's answer reflects its internal count representation.")
-    print("  0.5-0.8 MODERATE → Partial overlap; some directions shared, some diverge.")
-    print("  <0.5  LOW/VERY  → Probes diverge strongly. The model has count information in its")
-    print("         hidden states that it does NOT use when generating its verbal answer.")
-    print("         This is the strongest mechanistic justification for error-detection probing.")
 
     # ── save CSV ───────────────────────────────────────────────────────────────
     csv_path = args.output_csv or str(_ANALYSIS_DIR / "svcca_results.csv")
+    csv_parent = Path(csv_path).parent
+    csv_parent.mkdir(parents=True, exist_ok=True)
     fieldnames = [
         "seed", "model", "dataset", "probe_type",
         "gt_layer", "out_layer", "same_layer",
+        "requested_k", "weight_preprocessing",
         "weight_svcca", "weight_svcca_k",
+        "weight_all_corrs",
+        "gt_numerical_rank", "out_numerical_rank",
+        "gt_rank_tolerance", "out_rank_tolerance",
+        "gt_singular_values", "out_singular_values",
         "activ_svcca", "activ_svcca_k", "activ_svcca_note",
         "error",
+        "gt_checkpoint", "out_checkpoint",
     ]
     with open(csv_path, "w", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=fieldnames, extrasaction="ignore")
         writer.writeheader()
         writer.writerows(all_results)
     print(f"\nResults saved to: {csv_path}")
+
+    metadata_path = Path(csv_path).with_suffix(".metadata.json")
+    metadata = {
+        "metric": "mean cosine of principal angles between truncated weight row spaces",
+        "requested_k": args.k,
+        "datasets": selected_datasets,
+        "probe_types": list(args.probe_type or PROBE_TYPES),
+        "activation_analysis_enabled": not args.no_activations,
+        "logistic_preprocessing": "subtract mean class-weight vector before SVD",
+        "mlp_weight_scope": "fc1.weight row space only; not the complete MLP function",
+        "svd_dtype": "float64",
+        "rank_rule": "max(shape) * float64_eps * largest_singular_value",
+        "checkpoint_selection_warning": (
+            "Inputs are independently test-selected best-layer checkpoints; "
+            "gt_layer and out_layer may differ."
+        ),
+    }
+    with open(metadata_path, "w") as f:
+        json.dump(metadata, f, indent=2)
+        f.write("\n")
+    print(f"Metadata saved to: {metadata_path}")
 
 
 if __name__ == "__main__":

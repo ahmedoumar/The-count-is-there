@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import argparse
-import glob
 import itertools
 import json
 import math
@@ -26,18 +25,20 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from plots_style import apply_plot_style, close_fig, savefig_both
+from dataset_config import (
+    DATASET_LABELS,
+    DEFAULT_ANALYSIS_DATASETS,
+    SUPPORTED_DATASETS,
+    dataset_regex_fragment,
+    default_seed_results_globs,
+    resolve_datasets,
+    resolve_seed_result_dirs,
+)
 
 try:
     import seaborn as sns
 except Exception:  # pragma: no cover
     sns = None
-
-
-CORRECTION_FILE_RE = re.compile(
-    r"self_correction_results__msg_stronger__source_error_detector_detailed_results_"
-    r"(mlp|circular_seperately|logistic_seperately|circular_jointly)_"
-    r"(diff_col_diff_shape|diff_col_sing_shape|sing_col_diff_shape|sing_col_sing_shape)_(.+)\.json$"
-)
 
 SUPPORTED_MODEL_NAMES = (
     "InternVL2-1B",
@@ -46,29 +47,16 @@ SUPPORTED_MODEL_NAMES = (
     "Qwen3-VL-8B-Instruct",
 )
 MODEL_NAME_PATTERN = "|".join(re.escape(name) for name in SUPPORTED_MODEL_NAMES)
-
-PROBE_FILE_RE = re.compile(
-    r"test_(linear|logistic|circular|mlp)_metadata_"
-    r"(gt_probe|output_probe)_"
-    r"(diff_col_diff_shape|diff_col_sing_shape|sing_col_diff_shape|sing_col_sing_shape)_"
-    rf"({MODEL_NAME_PATTERN})\.json$"
-)
-
-DETECTOR_LAYER_FILE_RE = re.compile(
-    r"test_(mlp|circular_seperately|logistic_seperately|circular_jointly)_metadata_error_detection_"
-    r"(diff_col_diff_shape|diff_col_sing_shape|sing_col_diff_shape|sing_col_sing_shape)_"
-    rf"({MODEL_NAME_PATTERN})\.json$"
-)
-
-DATASET_ORDER = [
-    "diff_col_diff_shape",
-    "diff_col_sing_shape",
-    "sing_col_diff_shape",
-    "sing_col_sing_shape",
-]
+DATASET_ORDER = list(DEFAULT_ANALYSIS_DATASETS)
 DETECTOR_ORDER = ["mlp", "logistic_seperately", "circular_jointly", "circular_seperately"]
 PROBE_ARCH_ORDER = ["linear", "logistic", "circular", "mlp"]
 MODEL_ORDER = list(SUPPORTED_MODEL_NAMES)
+MODEL_SHORT_LABELS = {
+    "InternVL2-1B": "IV2-1B",
+    "Qwen3-VL-2B-Instruct": "Q3-2B",
+    "InternVL2-4B": "IV2-4B",
+    "Qwen3-VL-8B-Instruct": "Q3-8B",
+}
 
 PROBE_ARCH_LABELS = {
     "linear": "Lin",
@@ -82,16 +70,54 @@ DETECTOR_LABELS = {
     "circular_jointly": "Circ-J",
     "circular_seperately": "Circ-S",
 }
-DATASET_LABELS = {
-    "diff_col_diff_shape": "DC-DS",
-    "diff_col_sing_shape": "DC-SS",
-    "sing_col_diff_shape": "SC-DS",
-    "sing_col_sing_shape": "SC-SS",
-}
 
 PROBE_ARCH_LABEL_ORDER = [PROBE_ARCH_LABELS[a] for a in PROBE_ARCH_ORDER]
 DETECTOR_LABEL_ORDER = [DETECTOR_LABELS[d] for d in DETECTOR_ORDER]
 DATASET_LABEL_ORDER = [DATASET_LABELS[d] for d in DATASET_ORDER]
+CORRECTION_FILE_RE: re.Pattern[str]
+BASELINE_FILE_RE: re.Pattern[str]
+PROBE_FILE_RE: re.Pattern[str]
+DETECTOR_LAYER_FILE_RE: re.Pattern[str]
+
+
+def configure_selected_datasets(datasets: Sequence[str]) -> None:
+    """Update dataset-dependent globals and filename regexes for one run."""
+    global DATASET_ORDER
+    global DATASET_LABEL_ORDER
+    global CORRECTION_FILE_RE
+    global BASELINE_FILE_RE
+    global PROBE_FILE_RE
+    global DETECTOR_LAYER_FILE_RE
+
+    DATASET_ORDER = list(datasets)
+    DATASET_LABEL_ORDER = [DATASET_LABELS[d] for d in DATASET_ORDER]
+    dataset_fragment = dataset_regex_fragment(DATASET_ORDER)
+
+    CORRECTION_FILE_RE = re.compile(
+        r"self_correction_results__msg_stronger__source_error_detector_detailed_results_"
+        r"(mlp|circular_seperately|logistic_seperately|circular_jointly)_"
+        rf"({dataset_fragment})_(.+)\.json$"
+    )
+    BASELINE_FILE_RE = re.compile(
+        r"self_correction_results__msg_stronger__source_"
+        r"(naive_baseline|random_k)_error_detector_detailed_results_"
+        r"(mlp|circular_seperately|logistic_seperately|circular_jointly)_"
+        rf"({dataset_fragment})_(.+)\.json$"
+    )
+    PROBE_FILE_RE = re.compile(
+        r"test_(linear|logistic|circular|mlp)_metadata_"
+        r"(gt_probe|output_probe)_"
+        rf"({dataset_fragment})_"
+        rf"({MODEL_NAME_PATTERN})\.json$"
+    )
+    DETECTOR_LAYER_FILE_RE = re.compile(
+        r"test_(mlp|circular_seperately|logistic_seperately|circular_jointly)_metadata_error_detection_"
+        rf"({dataset_fragment})_"
+        rf"({MODEL_NAME_PATTERN})\.json$"
+    )
+
+
+configure_selected_datasets(DEFAULT_ANALYSIS_DATASETS)
 
 
 def parse_args() -> argparse.Namespace:
@@ -99,7 +125,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--seed_results_glob",
         nargs="+",
-        default=["arithmetic-error-probing/probing_results_SEED_*"],
+        default=default_seed_results_globs(),
         help="One or more seed result directories or glob patterns.",
     )
     parser.add_argument(
@@ -135,6 +161,17 @@ def parse_args() -> argparse.Namespace:
         default=20260218,
         help="Random seed for all stochastic analyses.",
     )
+    parser.add_argument(
+        "--datasets",
+        type=str,
+        nargs="+",
+        choices=list(SUPPORTED_DATASETS),
+        default=None,
+        help=(
+            "Dataset subset to include. Default: the four synthetic counting datasets. "
+            "Use `--datasets countbench` for CountBench-only analysis."
+        ),
+    )
     return parser.parse_args()
 
 
@@ -150,24 +187,6 @@ def _safe_int(x: object) -> int:
         return int(x)
     except Exception:
         return 0
-
-
-def resolve_seed_result_dirs(seed_result_inputs: Sequence[str]) -> List[Path]:
-    """Resolve one or more explicit directories and/or glob patterns."""
-    resolved: List[Path] = []
-    seen: set[str] = set()
-    for entry in seed_result_inputs:
-        for match in sorted(glob.glob(entry)):
-            path = Path(match)
-            if not path.is_dir():
-                continue
-            key = str(path.resolve())
-            if key in seen:
-                continue
-            seen.add(key)
-            resolved.append(path)
-    resolved.sort(key=lambda p: p.name)
-    return resolved
 
 
 def _order_model_col(df: pd.DataFrame, col: str = "model") -> pd.DataFrame:
@@ -199,12 +218,43 @@ def _clean_legend(ax: plt.Axes) -> None:
         "detector_label": "Detector",
         "dataset_label": "Dataset",
         "model": "Model",
+        **MODEL_SHORT_LABELS,
     }
     title = legend.get_title()
     if title is not None:
         title.set_text(replacements.get(title.get_text(), title.get_text()))
     for text in legend.get_texts():
         text.set_text(replacements.get(text.get_text(), text.get_text()))
+
+
+def _compact_legend(ax: plt.Axes, *, fontsize: float = 8.5, title_fontsize: float = 9.0) -> None:
+    """Reduce legend footprint for dense scatter plots."""
+    legend = ax.get_legend()
+    if legend is None:
+        return
+    legend.set_frame_on(True)
+    for text in legend.get_texts():
+        text.set_fontsize(fontsize)
+    title = legend.get_title()
+    if title is not None:
+        title.set_fontsize(title_fontsize)
+    legend._legend_box.sep = 4
+    try:
+        legend.set_alignment("left")
+    except Exception:
+        pass
+    legend.set_bbox_to_anchor((0.01, 0.01))
+    legend._loc = 3
+
+
+def _set_unit_interval(ax: plt.Axes, axis: str = "y") -> None:
+    """Clamp F1/accuracy-style axes to the standard [0, 1] interval."""
+    if axis == "x":
+        ax.set_xlim(0.0, 1.0)
+    elif axis == "y":
+        ax.set_ylim(0.0, 1.0)
+    else:
+        raise ValueError(f"Unsupported axis '{axis}'")
 
 
 def _subplots_for_models(
@@ -337,15 +387,6 @@ def parse_correction_runs(seed_dirs: Sequence[Path]) -> pd.DataFrame:
     if not df.empty:
         df = df.sort_values(["model", "dataset", "detector", "seed"]).reset_index(drop=True)
     return df
-
-
-# Regex for baseline result files (naive_baseline and random_k).
-BASELINE_FILE_RE = re.compile(
-    r"self_correction_results__msg_stronger__source_"
-    r"(naive_baseline|random_k)_error_detector_detailed_results_"
-    r"(mlp|circular_seperately|logistic_seperately|circular_jointly)_"
-    r"(diff_col_diff_shape|diff_col_sing_shape|sing_col_diff_shape|sing_col_sing_shape)_(.+)\.json$"
-)
 
 
 def parse_baseline_runs(seed_dirs: Sequence[Path]) -> pd.DataFrame:
@@ -524,7 +565,11 @@ def parse_detector_layer_metadata(seed_dirs: Sequence[Path]) -> pd.DataFrame:
 def parse_epoch_comparison(epoch2k_dir: str, epoch10k_dir: str) -> pd.DataFrame:
     def collect(base_dir: str) -> Dict[Tuple[str, str, str], float]:
         out: Dict[Tuple[str, str, str], float] = {}
-        for p in sorted(Path(base_dir).glob("self_correction_results__msg_stronger__source_error_detector_detailed_results_*.json")):
+        base_path = Path(base_dir)
+        if not base_path.is_dir():
+            print(f"[WARN] Epoch comparison directory not found, skipping: {base_path}")
+            return out
+        for p in sorted(base_path.glob("self_correction_results__msg_stronger__source_error_detector_detailed_results_*.json")):
             m = CORRECTION_FILE_RE.match(p.name)
             if not m:
                 continue
@@ -927,12 +972,14 @@ def draw_detector_plots(
             alpha=0.8,
         )
         _clean_legend(ax)
+        _compact_legend(ax)
     else:
         for model, g in p.groupby("model"):
             ax.scatter(g["detector_best_f1"], g["delta_acc_pp"], label=model, alpha=0.8)
         ax.legend()
     ax.set_xlabel("Best Detector F1")
     ax.set_ylabel("Delta Accuracy (pp)")
+    _set_unit_interval(ax, "x")
     ax.set_title("Detector F1 vs Correction Gain")
     savefig_both(fig, plot_dir, "fig_f1_vs_delta_scatter")
     close_fig(fig)
@@ -953,6 +1000,7 @@ def draw_detector_plots(
             alpha=0.85,
         )
         _clean_legend(ax)
+        _compact_legend(ax)
     else:
         for det, g in run_df.groupby("detector_label"):
             ax.scatter(g["tp_correction_rate_pct"], g["fp_preservation_rate_pct"], label=det, alpha=0.7)
@@ -1013,6 +1061,7 @@ def draw_probe_plots(
                         leg.remove()
             ax.set_title(f"{model} | {task}")
             ax.set_xlabel("Layer")
+            _set_unit_interval(ax, "y")
             if j == 0:
                 ax.set_ylabel("Probe F1")
             else:
@@ -1061,6 +1110,7 @@ def draw_probe_plots(
                             leg.remove()
                 ax.set_title(f"{model} | {task} | {dataset_label}")
                 ax.set_xlabel("Layer")
+                _set_unit_interval(ax, "y")
                 if j == 0:
                     ax.set_ylabel("Probe F1")
                 else:
@@ -1088,6 +1138,7 @@ def draw_probe_plots(
                 ax.bar(means.index, means.values)
             ax.set_title(f"{model} | {task}")
             ax.set_xlabel("Probe Architecture")
+            _set_unit_interval(ax, "y")
             if j == 0:
                 ax.set_ylabel("Best-Layer F1")
             else:
@@ -1122,6 +1173,7 @@ def draw_probe_plots(
                     ax.bar(means.index, means.values)
                 ax.set_title(f"{model} | {task} | {dataset_label}")
                 ax.set_xlabel("Probe Architecture")
+                _set_unit_interval(ax, "y")
                 if j == 0:
                     ax.set_ylabel("Best-Layer F1")
                 else:
@@ -1255,6 +1307,7 @@ def draw_probe_plots(
     axes[0].set_title("Output-Probe Best F1 vs Gain")
     axes[0].set_xlabel("Mean Best F1 (output_probe)")
     axes[0].set_ylabel("Mean Correction Delta (pp)")
+    _set_unit_interval(axes[0], "x")
     axes[1].set_title("(gt-output) Best F1 Gap vs Gain")
     axes[1].set_xlabel("Mean Best F1 Gap")
     axes[1].set_ylabel("")
@@ -1305,6 +1358,7 @@ def draw_error_detector_probe_plots(det_layer_df: pd.DataFrame, out_dir: Path) -
                     leg.remove()
         ax.set_title(model)
         ax.set_xlabel("Layer")
+        _set_unit_interval(ax, "y")
         if j == 0:
             ax.set_ylabel("Error Detector F1")
         else:
@@ -1348,6 +1402,7 @@ def draw_error_detector_probe_plots(det_layer_df: pd.DataFrame, out_dir: Path) -
                         leg.remove()
             ax.set_title(f"{model} | {dataset_label}")
             ax.set_xlabel("Layer")
+            _set_unit_interval(ax, "y")
             if j == 0:
                 ax.set_ylabel("Error Detector F1")
             else:
@@ -1411,6 +1466,7 @@ def draw_error_detector_probe_plots(det_layer_df: pd.DataFrame, out_dir: Path) -
                     leg.remove()
         ax.set_title(model)
         ax.set_xlabel("Error Detector")
+        _set_unit_interval(ax, "y")
         if j == 0:
             ax.set_ylabel("Best-Layer F1")
         else:
@@ -1443,6 +1499,7 @@ def draw_error_detector_probe_plots(det_layer_df: pd.DataFrame, out_dir: Path) -
                 ax.bar(means.index, means.values)
             ax.set_title(f"{model} | {dataset_label}")
             ax.set_xlabel("Error Detector")
+            _set_unit_interval(ax, "y")
             if j == 0:
                 ax.set_ylabel("Best-Layer F1")
             else:
@@ -1603,6 +1660,8 @@ def build_quick_summary_json(
 def main() -> None:
     args = parse_args()
     rng = np.random.default_rng(args.seed)
+    selected_datasets = resolve_datasets(args.datasets, default=DEFAULT_ANALYSIS_DATASETS)
+    configure_selected_datasets(selected_datasets)
 
     out_dir = Path(args.out_dir)
     seed_result_dirs = resolve_seed_result_dirs(args.seed_results_glob)
@@ -1864,13 +1923,13 @@ def main() -> None:
     assert det_layer_df.groupby(["seed", "model", "dataset", "detector"]).ngroups == expected_runs, (
         "Detector metadata is missing one or more (seed, model, dataset, detector) groups."
     )
-    assert set(run_df["total"].unique().tolist()) == {234}, "Unexpected total count values"
     assert run_df["naive_acc_after"].notna().all(), "Missing naive baseline data after merge"
     assert run_df["randomk_acc_after"].notna().all(), "Missing random-K baseline data after merge"
     assert run_df["detector_best_f1"].notna().all(), "Missing detector best-F1 values after metadata merge"
 
     print("Analysis build complete.")
     print(f"Output directory: {out_dir}")
+    print(f"Datasets: {selected_datasets}")
     print("Generated key files:")
     for f in [
         "run_level_metrics.csv",

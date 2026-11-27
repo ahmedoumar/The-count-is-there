@@ -1,113 +1,76 @@
-# VLM Counting Error Probing
+# The Count Is There, but Misaligned
 
-This repository runs and analyzes detector-guided self-correction for counting errors in VLMs (InternVL2 and Qwen3-VL variants), with multi-seed experiment outputs and paper-ready analysis artifacts.
+Code for **"The Count Is There, but Misaligned: Understanding and Correcting Counting Failures in VLMs"** (Findings of EACL 2027).
 
-## Repository Layout
+[[Paper (arXiv)](https://arxiv.org/abs/2607.09544)]
 
-- `arithmetic-error-probing/`
-  - Core package for data generation, activation extraction, probe/error-detector training, and self-correction.
-  - Includes datasets under `data/` and result folders such as:
-    - `probing_results_SEED_6`
-    - `probing_results_SEED_24`
-    - `probing_results_SEED_42`
-    - `probing_results_2K_epochs_seed_42`
-    - `probing_results_10K_epochs_seed_42`
-- `analysis_tmp/paper_analysis/`
-  - Reproducible aggregation/statistics/plot pipeline for detector + probe analyses.
-- Top-level run scripts:
-  - `run_pipeline.sh` (single model + dataset + seed)
-  - `run_batch_pipeline.sh` (loops over all datasets for a model, across seeds 6/24/42)
-  - `run_online_self_correction_best_probes.sh` (online correction sweep over best detector probes)
+We probe the hidden states of vision-language models on counting tasks, show that the correct count is often linearly decodable even when the model's answer is wrong, and use probe-based error detectors to trigger self-correction.
 
-## Quick Start
+## Setup
 
-### 1) Environment
-
-Use your Python environment with `torch`, `transformers`, `numpy`, `pandas`, `scipy`, `matplotlib`, and model-specific dependencies.
-
-If you use the local virtual environment:
+Python 3.10+ with `torch`, `transformers`, `numpy`, `pandas`, `scipy`, `scikit-learn`, `matplotlib`, and the model-specific dependencies for InternVL / Qwen-VL.
 
 ```bash
-source .vis_arith_proj/bin/activate
+python -m venv .vis_arith_proj && source .vis_arith_proj/bin/activate
+pip install torch transformers numpy pandas scipy scikit-learn matplotlib
 ```
 
-### 2) Run a Single Pipeline Job
+The run scripts activate `.vis_arith_proj` and set `HF_HOME` (override it with `export HF_HOME=...`).
+
+## Data
+
+- Synthetic counting sets (in `scripts/data/`): `diff_col_diff_shape`, `diff_col_sing_shape`, `sing_col_diff_shape`, `sing_col_sing_shape`. Regenerate them with `scripts/generate_counting_data.py`.
+- CountBench: `scripts/data/countbench/` (prepared with `scripts/prepare_countbench.py`).
+
+## Models
+
+`OpenGVLab/InternVL2-1B`, `OpenGVLab/InternVL2-4B`, `Qwen/Qwen3-VL-2B-Instruct`, `Qwen/Qwen3-VL-8B-Instruct`. An InternVL3-9B replication is in `scripts/experiments/` (see its [README](scripts/experiments/README_internvl3.md)).
+
+## Running
 
 ```bash
-./run_pipeline.sh <MODEL_ID> <DATASET_NAME> [SEED]
-```
-
-Example:
-
-```bash
+./run_pipeline.sh <MODEL_ID> <DATASET> [SEED]
+# e.g.
 ./run_pipeline.sh Qwen/Qwen3-VL-2B-Instruct diff_col_diff_shape 42
 ```
 
-Supported counting datasets:
-- `diff_col_diff_shape`
-- `diff_col_sing_shape`
-- `sing_col_diff_shape`
-- `sing_col_sing_shape`
-- `countbench` (CountBench benchmark dataset)
+The pipeline has four stages:
 
-### 3) Run Batch Jobs for One Model
+1. Extract activations (`scripts/generate_response_and_activation/get_activation_counting.py`)
+2. Train count probes: ridge, MLP, logistic, circular (`scripts/train/train_probes_on_counting.py`, `--probe_type 0-3`)
+3. Train error detectors (`--probe_type 4-7`)
+4. Detector-guided self-correction with naive and random-K baselines (`scripts/self_correction/self_correction_counting.py --all`)
 
-```bash
-./run_batch_pipeline.sh Qwen/Qwen3-VL-2B-Instruct
-```
+**Note:** stages 1–3 are commented out in `run_pipeline.sh`, so by default it only runs self-correction on existing detector outputs. For a run from scratch, uncomment them.
 
-This loops over seeds `6 24 42` and all four counting datasets.
+Other launchers:
 
-### 4) Run Online Self-Correction Sweep
+- `run_batch_pipeline.sh <MODEL_ID>`: all four synthetic datasets × seeds 6, 24, 42
+- `run_pipeline_parallel.sh <MODEL_ID> [SEED]`: self-correction parallelised across datasets
+- `run_online_self_correction_best_probes.sh`: online correction using the best probe layers
 
-```bash
-./run_online_self_correction_best_probes.sh
-```
+Results go to `scripts/probing_results_SEED_<seed>/`.
 
-Optional overrides are passed via environment variables, e.g.:
-
-```bash
-SEEDS="6 24 42" \
-MODELS="Qwen3-VL-2B-Instruct InternVL2-1B InternVL2-4B Qwen3-VL-8B-Instruct" \
-PROBES="mlp logistic_seperately circular_seperately circular_jointly" \
-./run_online_self_correction_best_probes.sh
-```
-
-## Analysis Pipeline
-
-Build the paper analysis tables/plots from run artifacts:
+## Analysis
 
 ```bash
 python analysis_tmp/paper_analysis/build_paper_analysis.py
 ```
 
-Main outputs are written to:
-- `analysis_tmp/paper_analysis/*.csv` (run-level metrics, baseline comparisons, detector/probe summaries)
-- `analysis_tmp/paper_analysis/stats_with_fdr.json` (statistical tests with FDR correction)
-- `analysis_tmp/paper_analysis/summary_snapshot.json` (summary statistics snapshot)
-- `analysis_tmp/paper_analysis/plots/` (publication-ready figures in PDF and PNG formats)
-- `analysis_tmp/paper_analysis/plots_svcca/` (SVCCA analysis visualizations)
+This aggregates results over seeds, models, datasets and detectors, runs the statistical tests (McNemar exact tests with Benjamini–Hochberg FDR), and writes the tables and figures. The probe-similarity analyses (SVCCA, CKA, matched-layer reliability) are in the same directory. See [analysis_tmp/paper_analysis/README.md](analysis_tmp/paper_analysis/README.md) for options.
 
-The pipeline aggregates results across:
-- Seeds: 6, 24, 42
-- Models: InternVL2-1B, InternVL2-4B, Qwen3-VL-2B-Instruct, Qwen3-VL-8B-Instruct
-- Datasets: All four synthetic shape/color counting tasks + CountBench
-- Detectors: MLP, logistic (separately), circular (jointly & separately)
+Additional experiments: `scripts/causal_intervention/` (causal steering of count representations) and `scripts/entropy_baseline_counting.py` (an entropy-based error-detection baseline).
 
-See [analysis_tmp/paper_analysis/README.md](analysis_tmp/paper_analysis/README.md) for full options.
+## Citation
 
-## Supported Models
-
-The pipeline has been tested and validated with:
-- **Qwen3-VL-2B-Instruct** (2B parameters)
-- **Qwen3-VL-8B-Instruct** (8B parameters)
-- **OpenGVLab/InternVL2-1B** (1B parameters)
-- **OpenGVLab/InternVL2-4B** (4B parameters)
-
-## Notes
-
-- All experiments use three random seeds (6, 24, 42) for reproducibility
-- Large intermediate tensors (`*.pt`) are ignored by `.gitignore`
-- Run logs are emitted as `nohup_2K_seed_*.out` and `nohup_countbench_full_*.out` at repo root
-- The upstream/original project README is in `arithmetic-error-probing/README.md`
-- Statistical tests use McNemar exact tests with Benjamini-Hochberg FDR correction
+```bibtex
+@misc{elshangiti2026counttheremisalignedunderstanding,
+      title={The Count Is There, but Misaligned: Understanding and Correcting Counting Failures in VLMs},
+      author={Ahmed Oumar El-Shangiti and Abzal Nurgazy and Hilal AlQuabeh and Nikolai Rozanov and Kentaro Inui},
+      year={2026},
+      eprint={2607.09544},
+      archivePrefix={arXiv},
+      primaryClass={cs.CV},
+      url={https://arxiv.org/abs/2607.09544},
+}
+```

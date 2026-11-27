@@ -75,11 +75,11 @@ def create_correction_messages():
         dict: Dictionary with message types and their content
     """
     return {
-        # "strongv2": "That's incorrect. Recount every visible item in the image carefully.",
+        #"strongv2": "That's incorrect. Recount every visible item in the image carefully.",
         # "strongcounting": "The count is wrong. The correct number must be obtained by visually counting each object.",
-        #  "counting": "I made an error in my previous count—there appears to be a different number of objects in the image. I'll recount carefully, step by step:",
-        "stronger": "That's definitely wrong. The correct count should be:",
-        # "suspecious": "That step looks suspecious. Let's re-do just this step:",
+        "counting": "I made an error in my previous count—there appears to be a different number of objects in the image. I'll recount carefully, step by step:",
+        #"stronger": "That's definitely wrong. The correct count should be:",
+        #"suspecious": "That step looks suspecious. Let's re-do just this step:",
         # "neutral": "That step looks incorrect. Let's re-do just this step:",
         # "specific": "The calculation in this step is incorrect. Let's recalculate:",
         # "detailed": "I made an error in adding these numbers. Let me compute the sum correctly step by step:",

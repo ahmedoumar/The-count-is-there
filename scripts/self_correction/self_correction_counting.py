@@ -7,26 +7,26 @@ import sys
 
 import numpy as np
 import torch
-from tqdm import tqdm
-from transformers import AutoModelForCausalLM, AutoProcessor
 
-# Try importing from sibling module
 try:
-    from self_correction import generate_analysis_report, create_correction_messages
+    from tqdm import tqdm
 except ImportError:
-    parent_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    module_dir = os.path.dirname(os.path.abspath(__file__))
-    if parent_dir not in sys.path:
-        sys.path.append(parent_dir)
-    if module_dir not in sys.path:
-        sys.path.append(module_dir)
-    try:
-        from self_correction import generate_analysis_report, create_correction_messages
-    except ImportError:
-        from arithmetic_error_probing.self_correction.self_correction import (
-            generate_analysis_report,
-            create_correction_messages,
-        )
+    def tqdm(iterable, **_kwargs):
+        return iterable
+
+MODULE_DIR = os.path.dirname(os.path.abspath(__file__))
+PARENT_DIR = os.path.dirname(MODULE_DIR)
+if MODULE_DIR not in sys.path:
+    sys.path.append(MODULE_DIR)
+if PARENT_DIR not in sys.path:
+    sys.path.append(PARENT_DIR)
+
+from entropy_baseline_counting import (
+    build_candidate_token_map,
+    compute_binary_metrics,
+    normalize_text,
+    score_sample,
+)
 
 from counting_vlm_backend import (
     MODEL_FAMILY_INTERNVL,
@@ -78,6 +78,30 @@ WORD_TO_INT = {
 }
 
 
+def load_self_correction_helpers():
+    try:
+        from self_correction import generate_analysis_report, create_correction_messages
+
+        return generate_analysis_report, create_correction_messages
+    except ImportError:
+        from arithmetic_error_probing.self_correction.self_correction import (
+            generate_analysis_report,
+            create_correction_messages,
+        )
+
+        return generate_analysis_report, create_correction_messages
+
+
+def get_correction_messages():
+    _, create_correction_messages = load_self_correction_helpers()
+    return create_correction_messages()
+
+
+def run_analysis_report(results, report_dir):
+    generate_analysis_report, _ = load_self_correction_helpers()
+    generate_analysis_report(results, report_dir)
+
+
 def process_vision_info_fallback(messages):
     images = []
     videos = []
@@ -114,6 +138,8 @@ def parse_response(response):
 
 
 def select_qwen_model_class(model_id):
+    from transformers import AutoModelForCausalLM
+
     if "Qwen3" in model_id:
         if HAS_QWEN3:
             return Qwen3VLForConditionalGeneration
@@ -127,6 +153,178 @@ def select_qwen_model_class(model_id):
             return Qwen2VLForConditionalGeneration
         return AutoModelForCausalLM
     return AutoModelForCausalLM
+
+
+def infer_candidate_counts_from_results(items):
+    counts = sorted({int(item["true_count"]) for item in items if "true_count" in item})
+    if not counts:
+        counts = sorted({int(item["count"]) for item in items if "count" in item})
+    if not counts:
+        raise ValueError("Could not infer candidate counts from the results file.")
+    return counts
+
+
+def build_entropy_detector_results(
+    model,
+    io_obj,
+    model_family,
+    items,
+    id_to_image,
+    max_new_tokens,
+):
+    candidate_counts = infer_candidate_counts_from_results(items)
+    candidate_token_map = build_candidate_token_map(io_obj, candidate_counts)
+    budget_k = sum(int(item.get("predicted_error", 0)) for item in items)
+
+    scored_rows = []
+    missing_image_rows = []
+    failed_samples = []
+
+    print("\nScoring entropy/logits baseline on the same evaluation subset...")
+    print(f"Candidate counts: {candidate_counts}")
+    print(f"Budget-matched intervention count K: {budget_k}")
+
+    for item in tqdm(items, desc="Entropy detector scoring"):
+        sample_id = item["id"]
+        image_path = id_to_image.get(sample_id)
+        true_count = int(item.get("true_count", item.get("count", 0)))
+        question = item.get("question", BASE_QUESTION)
+        saved_response = item.get("model_response", "")
+        parsed_saved_count = parse_response(saved_response)
+        ground_truth = int(item.get("ground_truth", parsed_saved_count == true_count))
+        true_error = int(item.get("true_error", 1 - ground_truth))
+
+        base_row = {
+            "id": sample_id,
+            "question": question,
+            "ground_truth": ground_truth,
+            "true_error": true_error,
+            "model_response": saved_response,
+            "true_count": true_count,
+            "baseline_type": "entropy_count_logits",
+            "candidate_counts": candidate_counts,
+        }
+
+        if not image_path:
+            missing_image_rows.append(
+                {
+                    **base_row,
+                    "entropy": -1.0,
+                    "confidence": 1.0,
+                    "count_distribution": {},
+                    "rescored_response": "",
+                    "response_match": False,
+                    "predicted_error": 0,
+                    "prediction": 1,
+                    "selected_rank": None,
+                    "scoring_status": "missing_image",
+                }
+            )
+            continue
+
+        try:
+            score_result = score_sample(
+                model_family=model_family,
+                model=model,
+                io_obj=io_obj,
+                image_path=image_path,
+                question=question,
+                candidate_token_map=candidate_token_map,
+                max_new_tokens=max_new_tokens,
+            )
+        except Exception as exc:
+            failed_samples.append({"id": sample_id, "error": str(exc)})
+            continue
+
+        entropy = float(score_result["entropy"])
+        scored_rows.append(
+            {
+                **base_row,
+                "entropy": entropy,
+                "confidence": float(max(0.0, min(1.0, 1.0 - entropy))),
+                "count_distribution": score_result["count_distribution"],
+                "rescored_response": score_result["rescored_response"],
+                "response_match": normalize_text(score_result["rescored_response"]) == normalize_text(saved_response),
+                "scoring_status": "ok",
+            }
+        )
+
+    if failed_samples:
+        raise RuntimeError(
+            f"Entropy/logits scoring failed for {len(failed_samples)} samples. "
+            f"First failure: {failed_samples[0]['id']} -> {failed_samples[0]['error']}"
+        )
+
+    if not scored_rows and not missing_image_rows:
+        raise RuntimeError("No samples were available for entropy/logits scoring.")
+
+    effective_k = min(budget_k, len(scored_rows))
+    if effective_k < budget_k:
+        print(
+            f"[WARN] Only {len(scored_rows)} samples were scoreable, so K was clamped from "
+            f"{budget_k} to {effective_k}."
+        )
+
+    ranked_rows = sorted(scored_rows, key=lambda row: (-row["entropy"], row["id"]))
+    for rank, row in enumerate(ranked_rows, start=1):
+        predicted_error = 1 if rank <= effective_k else 0
+        row["selected_rank"] = rank
+        row["predicted_error"] = predicted_error
+        row["prediction"] = 0 if predicted_error == 1 else 1
+
+    output_rows = sorted(ranked_rows + missing_image_rows, key=lambda row: row["id"])
+    wrong_entropies = [row["entropy"] for row in ranked_rows if row["true_error"] == 1]
+    correct_entropies = [row["entropy"] for row in ranked_rows if row["true_error"] == 0]
+    metrics = compute_binary_metrics(output_rows)
+    mismatches = [row for row in ranked_rows if not row["response_match"]]
+
+    print("\n--- Entropy Detector Summary ---")
+    print(f"Scored rows: {len(output_rows)}")
+    print(f"Missing-image rows kept unflagged: {len(missing_image_rows)}")
+    print(f"Flagged rows: {sum(row['predicted_error'] for row in output_rows)} / {len(output_rows)}")
+    if wrong_entropies:
+        print(f"Mean entropy (wrong first-pass samples):   {sum(wrong_entropies) / len(wrong_entropies):.4f}")
+    if correct_entropies:
+        print(f"Mean entropy (correct first-pass samples): {sum(correct_entropies) / len(correct_entropies):.4f}")
+    print(
+        "Flagging metrics against true_error: "
+        f"precision={metrics['precision']:.4f} "
+        f"recall={metrics['recall']:.4f} "
+        f"f1={metrics['f1']:.4f}"
+    )
+    print(f"Response mismatches vs saved model_response: {len(mismatches)} / {len(ranked_rows)}")
+
+    return output_rows
+
+
+def print_method_comparison(probe_metrics, entropy_metrics):
+    print("\n=== Self-Correction Comparison: Probe vs Entropy ===")
+    for msg_type, probe_row in probe_metrics.items():
+        entropy_row = entropy_metrics.get(msg_type)
+        if entropy_row is None:
+            continue
+        print(f"\nMessage type: {msg_type}")
+        print("Method           Acc Before   Acc After   Delta      Intervention")
+        print(
+            f"Probe-guided     {probe_row['accuracy_before']:.2%}      "
+            f"{probe_row['accuracy_after']:.2%}     {probe_row['delta_accuracy']:+.2%}    "
+            f"{probe_row['intervention_count']}/{probe_row['total_samples']}"
+        )
+        print(
+            f"Entropy-guided   {entropy_row['accuracy_before']:.2%}      "
+            f"{entropy_row['accuracy_after']:.2%}     {entropy_row['delta_accuracy']:+.2%}    "
+            f"{entropy_row['intervention_count']}/{entropy_row['total_samples']}"
+        )
+        print(
+            "Probe-guided: "
+            f"TP correction={probe_row['tp_correction_rate']:.2%}, "
+            f"FP preservation={probe_row['fp_preservation_rate']:.2%}"
+        )
+        print(
+            "Entropy-guided: "
+            f"TP correction={entropy_row['tp_correction_rate']:.2%}, "
+            f"FP preservation={entropy_row['fp_preservation_rate']:.2%}"
+        )
 
 
 def categorize_results(results):
@@ -343,8 +541,10 @@ def evaluate_detector_guided_correction(
     message_type_arg,
     output_dir_arg="",
     config=None,
+    save_outputs=True,
+    summary_label="Detector-Guided",
 ):
-    correction_messages = create_correction_messages()
+    correction_messages = get_correction_messages()
 
     if message_type_arg == "-1":
         messages_to_run = correction_messages
@@ -353,10 +553,10 @@ def evaluate_detector_guided_correction(
         messages_to_run = {message_type_arg: msg}
 
     base_dir = output_dir_arg if output_dir_arg else os.path.dirname(results_file_path)
-    if base_dir:
-        os.makedirs(base_dir, exist_ok=True)
     input_filename = os.path.basename(results_file_path)
     input_stem = os.path.splitext(input_filename)[0]
+    if save_outputs and base_dir:
+        os.makedirs(base_dir, exist_ok=True)
 
     count_tp = len(tp_items)
     count_fp = len(fp_items)
@@ -401,62 +601,64 @@ def evaluate_detector_guided_correction(
         accuracy_after = (count_tn + preserved_fp + corrected_tp) / total_samples if total_samples > 0 else 0
         delta_accuracy = accuracy_after - accuracy_before
 
-        output_filename = f"self_correction_results__msg_{msg_type}__source_{input_stem}.json"
-        output_path = os.path.join(base_dir, output_filename) if base_dir else output_filename
+        report_path = None
+        if save_outputs:
+            output_filename = f"self_correction_results__msg_{msg_type}__source_{input_stem}.json"
+            output_path = os.path.join(base_dir, output_filename) if base_dir else output_filename
 
-        save_data = {
-            "message_type": msg_type,
-            "source_file": input_filename,
-            "counts": {
-                "tp": count_tp,
-                "fp": count_fp,
-                "tn": count_tn,
-                "fn": count_fn,
-                "total": total_samples,
-            },
-            "metrics": {
-                "accuracy_before": accuracy_before,
-                "accuracy_after": accuracy_after,
-                "delta_accuracy": delta_accuracy,
-                "tp_correction_rate": tp_results["correction_rate"],
-                "fp_preservation_rate": fp_results["correction_rate"],
-                "intervention_rate": (count_tp + count_fp) / total_samples if total_samples > 0 else 0,
-            },
-            "true_positives_correction": tp_results["details"],
-            "false_positives_correction": fp_results["details"],
-            "config": config,
-        }
+            save_data = {
+                "message_type": msg_type,
+                "source_file": input_filename,
+                "counts": {
+                    "tp": count_tp,
+                    "fp": count_fp,
+                    "tn": count_tn,
+                    "fn": count_fn,
+                    "total": total_samples,
+                },
+                "metrics": {
+                    "accuracy_before": accuracy_before,
+                    "accuracy_after": accuracy_after,
+                    "delta_accuracy": delta_accuracy,
+                    "tp_correction_rate": tp_results["correction_rate"],
+                    "fp_preservation_rate": fp_results["correction_rate"],
+                    "intervention_rate": (count_tp + count_fp) / total_samples if total_samples > 0 else 0,
+                },
+                "true_positives_correction": tp_results["details"],
+                "false_positives_correction": fp_results["details"],
+                "config": config,
+            }
 
-        with open(output_path, "w") as f:
-            json.dump(save_data, f, indent=2)
-        print(f"Saved detailed results to {output_path}")
+            with open(output_path, "w") as f:
+                json.dump(save_data, f, indent=2)
+            print(f"Saved detailed results to {output_path}")
 
-        report_dir_name = f"report_{msg_type}_{input_stem}"
-        report_dir = os.path.join(base_dir, report_dir_name) if base_dir else report_dir_name
-        os.makedirs(report_dir, exist_ok=True)
+            report_dir_name = f"report_{msg_type}_{input_stem}"
+            report_dir = os.path.join(base_dir, report_dir_name) if base_dir else report_dir_name
+            os.makedirs(report_dir, exist_ok=True)
 
-        generate_analysis_report(results, report_dir)
+            run_analysis_report(results, report_dir)
 
-        report_path = os.path.join(report_dir, "detector_guided_correction_analysis.md")
-        with open(report_path, "a") as f:
-            f.write("\n\n## Overall Accuracy Metrics\n")
-            f.write(
-                f"- **Accuracy Before Intervention**: {accuracy_before:.2%} ({count_tn + count_fp}/{total_samples})\n"
-            )
-            f.write(
-                f"- **Accuracy After Intervention**: {accuracy_after:.2%} "
-                f"({count_tn + preserved_fp + corrected_tp}/{total_samples})\n"
-            )
-            f.write(f"  - ΔAccuracy: {delta_accuracy:+.2%}\n")
-            f.write(f"  - Base Correct (TN): {count_tn}\n")
-            f.write(f"  - Preserved False Alarms: {preserved_fp}/{count_fp}\n")
-            f.write(f"  - Corrected Errors: {corrected_tp}/{count_tp}\n")
-            f.write(f"  - Intervention Rate: {(count_tp + count_fp) / total_samples:.1%} ({count_tp + count_fp}/{total_samples})\n")
+            report_path = os.path.join(report_dir, "detector_guided_correction_analysis.md")
+            with open(report_path, "a") as f:
+                f.write("\n\n## Overall Accuracy Metrics\n")
+                f.write(
+                    f"- **Accuracy Before Intervention**: {accuracy_before:.2%} ({count_tn + count_fp}/{total_samples})\n"
+                )
+                f.write(
+                    f"- **Accuracy After Intervention**: {accuracy_after:.2%} "
+                    f"({count_tn + preserved_fp + corrected_tp}/{total_samples})\n"
+                )
+                f.write(f"  - ΔAccuracy: {delta_accuracy:+.2%}\n")
+                f.write(f"  - Base Correct (TN): {count_tn}\n")
+                f.write(f"  - Preserved False Alarms: {preserved_fp}/{count_fp}\n")
+                f.write(f"  - Corrected Errors: {corrected_tp}/{count_tp}\n")
+                f.write(f"  - Intervention Rate: {(count_tp + count_fp) / total_samples:.1%} ({count_tp + count_fp}/{total_samples})\n")
 
-        print(f"Analysis report updated at {report_path}")
+            print(f"Analysis report updated at {report_path}")
 
         # Stdout summary — mirrors naive/random-K format for easy log comparison
-        print(f"\n--- Detector-Guided Results ({msg_type}) ---")
+        print(f"\n--- {summary_label} Results ({msg_type}) ---")
         print(f"Intervention rate: {count_tp + count_fp}/{total_samples} "
               f"({(count_tp + count_fp) / total_samples:.1%}) | TP={count_tp} FP={count_fp}")
         print(f"Accuracy before:   {accuracy_before:.2%} ({count_tn + count_fp}/{total_samples})")
@@ -491,7 +693,7 @@ def evaluate_naive_correction(
     config=None,
 ):
     """Naive self-correction baseline: re-prompt EVERY sample, no detector."""
-    correction_messages = create_correction_messages()
+    correction_messages = get_correction_messages()
 
     if message_type_arg == "-1":
         messages_to_run = correction_messages
@@ -606,7 +808,7 @@ def evaluate_random_k_correction(
     so this baseline is budget-matched to the detector-guided approach.
     Items are chosen with a fixed seed for reproducibility.
     """
-    correction_messages = create_correction_messages()
+    correction_messages = get_correction_messages()
 
     if message_type_arg == "-1":
         messages_to_run = correction_messages
@@ -777,7 +979,26 @@ def main():
             "Equivalent to passing -1 in run_pipeline.sh."
         ),
     )
+    parser.add_argument(
+        "--compare_entropy",
+        action="store_true",
+        help=(
+            "Run only two methods in one model load: "
+            "(1) probe-guided correction from --results_file and "
+            "(2) logits/entropy-guided correction with the same intervention budget. "
+            "This mode prints stats only and does not write self-correction result files."
+        ),
+    )
+    parser.add_argument(
+        "--entropy_max_new_tokens",
+        type=int,
+        default=8,
+        help="Maximum generated tokens when rescoring first-pass outputs for the entropy/logits baseline.",
+    )
     args = parser.parse_args()
+
+    if args.compare_entropy and (args.naive or args.random_k or args.run_all):
+        parser.error("--compare_entropy cannot be combined with --naive, --random_k, or --all.")
 
     random.seed(args.seed)
     np.random.seed(args.seed)
@@ -804,6 +1025,8 @@ def main():
 
     try:
         if model_family == MODEL_FAMILY_QWEN:
+            from transformers import AutoProcessor
+
             model_class = select_qwen_model_class(args.model_id)
             model = model_class.from_pretrained(
                 args.model_id,
@@ -827,7 +1050,56 @@ def main():
         if image_path:
             id_to_image[item["id"]] = image_path
 
-    if args.run_all:
+    if args.compare_entropy:
+        print("\n*** COMPARISON MODE: probe-guided vs entropy/logits-guided ***")
+        tp_items, fp_items, tn_items, fn_items = categorize_results(results)
+
+        print("\n[1/2] Probe-guided correction")
+        probe_metrics = evaluate_detector_guided_correction(
+            model=model,
+            io_obj=io_obj,
+            model_family=model_family,
+            tp_items=tp_items,
+            fp_items=fp_items,
+            tn_items=tn_items,
+            fn_items=fn_items,
+            id_to_image=id_to_image,
+            results_file_path=args.results_file,
+            message_type_arg=args.message_type,
+            output_dir_arg=args.output_dir,
+            config=vars(args),
+            save_outputs=False,
+            summary_label="Probe-Guided",
+        )
+
+        print("\n[2/2] Entropy/logits-guided correction")
+        entropy_results = build_entropy_detector_results(
+            model=model,
+            io_obj=io_obj,
+            model_family=model_family,
+            items=results,
+            id_to_image=id_to_image,
+            max_new_tokens=args.entropy_max_new_tokens,
+        )
+        entropy_tp, entropy_fp, entropy_tn, entropy_fn = categorize_results(entropy_results)
+        entropy_metrics = evaluate_detector_guided_correction(
+            model=model,
+            io_obj=io_obj,
+            model_family=model_family,
+            tp_items=entropy_tp,
+            fp_items=entropy_fp,
+            tn_items=entropy_tn,
+            fn_items=entropy_fn,
+            id_to_image=id_to_image,
+            results_file_path=args.results_file,
+            message_type_arg=args.message_type,
+            output_dir_arg=args.output_dir,
+            config=vars(args),
+            save_outputs=False,
+            summary_label="Entropy-Guided",
+        )
+        print_method_comparison(probe_metrics, entropy_metrics)
+    elif args.run_all:
         # ── Full suite: one model load, all three modes ───────────────────────
         print("\n*** ALL MODES: detector-guided → naive → random-K ***")
         tp_items, fp_items, tn_items, fn_items = categorize_results(results)
