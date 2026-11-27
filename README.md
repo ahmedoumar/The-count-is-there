@@ -7,7 +7,7 @@ Code for **"The Count Is There, but Misaligned: Understanding and Correcting Cou
 We probe the hidden states of vision-language models on counting tasks, show that the correct count is often linearly decodable even when the model's answer is wrong, and use probe-based error detectors to trigger self-correction.
 
 <p align="center">
-  <img src="assets/overview.png" alt="Overview: representation analysis, causal intervention, and detector-guided self-correction" width="100%">
+  <img src="assets/figure1.png" alt="Overview: representation analysis, causal intervention, and detector-guided self-correction" width="100%">
 </p>
 
 ## Results
