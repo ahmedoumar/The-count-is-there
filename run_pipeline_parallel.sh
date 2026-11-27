@@ -70,7 +70,8 @@ run_dataset_worker() {
     cd scripts
 
     export PYTHONPATH="${PYTHONPATH:-}:$(pwd)"
-    export HF_HOME="${HF_HOME:-/workspace/cache/huggingface}"
+    # original: export HF_HOME="/workspace/cache/huggingface"
+    export HF_HOME="${HF_HOME:-$HOME/.cache/huggingface}"
 
     mkdir -p "$HF_HOME"
     mkdir -p "$OUTPUT_DIR"

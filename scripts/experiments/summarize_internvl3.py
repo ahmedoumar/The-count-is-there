@@ -6,7 +6,8 @@ import re
 import sys
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT / 'analysis_tmp/paper_analysis'))
+# original: sys.path.insert(0, str(ROOT / 'analysis_tmp/paper_analysis'))
+sys.path.insert(0, str(ROOT / 'analysis'))
 sys.path.insert(0, str(ROOT / 'scripts'))
 import build_paper_analysis as analysis
 from train.train_probes_on_counting import parse_response

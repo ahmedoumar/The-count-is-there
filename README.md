@@ -8,14 +8,14 @@ We probe the hidden states of vision-language models on counting tasks, show tha
 
 ## Setup
 
-Python 3.10+ with `torch`, `transformers`, `numpy`, `pandas`, `scipy`, `scikit-learn`, `matplotlib`, and the model-specific dependencies for InternVL / Qwen-VL.
+Python 3.11. Pinned versions are in `requirements.txt`.
 
 ```bash
-python -m venv .vis_arith_proj && source .vis_arith_proj/bin/activate
-pip install torch transformers numpy pandas scipy scikit-learn matplotlib
+python3.11 -m venv .vis_arith_proj && source .vis_arith_proj/bin/activate
+pip install -r requirements.txt
 ```
 
-The run scripts activate `.vis_arith_proj` and set `HF_HOME` (override it with `export HF_HOME=...`).
+The run scripts activate `.vis_arith_proj`. Models are cached in `$HF_HOME` (default `~/.cache/huggingface`).
 
 ## Data
 
@@ -41,12 +41,16 @@ The pipeline has four stages:
 3. Train error detectors (`--probe_type 4-7`)
 4. Detector-guided self-correction with naive and random-K baselines (`scripts/self_correction/self_correction_counting.py --all`)
 
-**Note:** stages 1–3 are commented out in `run_pipeline.sh`, so by default it only runs self-correction on existing detector outputs. For a run from scratch, uncomment them.
+To rerun only self-correction on existing detector outputs, set `SKIP_TRAINING=1`:
+
+```bash
+SKIP_TRAINING=1 ./run_pipeline.sh Qwen/Qwen3-VL-2B-Instruct diff_col_diff_shape 42
+```
 
 Other launchers:
 
 - `run_batch_pipeline.sh <MODEL_ID>`: all four synthetic datasets × seeds 6, 24, 42
-- `run_pipeline_parallel.sh <MODEL_ID> [SEED]`: self-correction parallelised across datasets
+- `run_pipeline_parallel.sh <MODEL_ID> [SEED]`: self-correction only, parallelised across datasets (needs trained detectors)
 - `run_online_self_correction_best_probes.sh`: online correction using the best probe layers
 
 Results go to `scripts/probing_results_SEED_<seed>/`.
@@ -54,10 +58,10 @@ Results go to `scripts/probing_results_SEED_<seed>/`.
 ## Analysis
 
 ```bash
-python analysis_tmp/paper_analysis/build_paper_analysis.py
+python analysis/build_paper_analysis.py
 ```
 
-This aggregates results over seeds, models, datasets and detectors, runs the statistical tests (McNemar exact tests with Benjamini–Hochberg FDR), and writes the tables and figures. The probe-similarity analyses (SVCCA, CKA, matched-layer reliability) are in the same directory. See [analysis_tmp/paper_analysis/README.md](analysis_tmp/paper_analysis/README.md) for options.
+This aggregates results over seeds, models, datasets and detectors, runs the statistical tests (McNemar exact tests with Benjamini–Hochberg FDR), and writes the tables and figures. The probe-similarity analyses (SVCCA, CKA, matched-layer reliability) are in the same directory. See [analysis/README.md](analysis/README.md) for options.
 
 Additional experiments: `scripts/causal_intervention/` (causal steering of count representations) and `scripts/entropy_baseline_counting.py` (an entropy-based error-detection baseline).
 

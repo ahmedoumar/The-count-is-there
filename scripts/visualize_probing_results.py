@@ -170,7 +170,8 @@ def main():
     parser.add_argument("--model_prefix", type=str, required=True, help="Prefix for model (e.g., Qwen3-VL-2B-Instruct)")
     args = parser.parse_args()
 
-    base_dir = "/workspace/Ahmed/arithmetic-error-probing/arithmetic-error-probing"
+    # original: base_dir = "/workspace/Ahmed/arithmetic-error-probing/arithmetic-error-probing"
+    base_dir = os.path.dirname(os.path.abspath(__file__))  # scripts/
     results_dir = os.path.join(base_dir, "probing_results")
     output_dir = os.path.join(results_dir, "visualizations")
     

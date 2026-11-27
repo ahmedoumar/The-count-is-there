@@ -130,17 +130,20 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--epoch2k_dir",
-        default="arithmetic-error-probing/probing_results_2K_epochs_seed_42",
+        # original: default="arithmetic-error-probing/probing_results_2K_epochs_seed_42",
+        default="scripts/probing_results_2K_epochs_seed_42",
         help="2K epoch comparison directory.",
     )
     parser.add_argument(
         "--epoch10k_dir",
-        default="arithmetic-error-probing/probing_results_10K_epochs_seed_42",
+        # original: default="arithmetic-error-probing/probing_results_10K_epochs_seed_42",
+        default="scripts/probing_results_10K_epochs_seed_42",
         help="10K epoch comparison directory.",
     )
     parser.add_argument(
         "--out_dir",
-        default="analysis_tmp/paper_analysis",
+        # original: default="analysis_tmp/paper_analysis",
+        default="analysis",
         help="Output directory for tables, json, and plots.",
     )
     parser.add_argument(

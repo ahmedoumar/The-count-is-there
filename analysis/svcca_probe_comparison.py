@@ -15,9 +15,9 @@ This weight metric is not statistical CCA or activation SVCCA. The historical
 activation-projection calculation remains a separate metric.
 
 Usage:
-    python analysis_tmp/paper_analysis/svcca_probe_comparison.py --results_dir arithmetic-error-probing/probing_results_SEED_42
-    python analysis_tmp/paper_analysis/svcca_probe_comparison.py --results_dir arithmetic-error-probing/probing_results_SEED_42 --probe_type logistic
-    python analysis_tmp/paper_analysis/svcca_probe_comparison.py --all_seeds
+    python analysis/svcca_probe_comparison.py --results_dir scripts/probing_results_SEED_42
+    python analysis/svcca_probe_comparison.py --results_dir scripts/probing_results_SEED_42 --probe_type logistic
+    python analysis/svcca_probe_comparison.py --all_seeds
 """
 
 import argparse
@@ -42,8 +42,11 @@ from dataset_config import (
 
 # ── path setup ───────────────────────────────────────────────────────────────
 _SCRIPT_DIR = Path(__file__).resolve().parent
-_REPO_ROOT = _SCRIPT_DIR.parents[1]
-_PKG_DIR = _REPO_ROOT / "arithmetic-error-probing"
+# original (when this file lived in analysis/):
+# _REPO_ROOT = _SCRIPT_DIR.parents[1]
+# _PKG_DIR = _REPO_ROOT / "arithmetic-error-probing"
+_REPO_ROOT = _SCRIPT_DIR.parents[0]
+_PKG_DIR = _REPO_ROOT / "scripts"
 _SCRIPTS_DIR = _REPO_ROOT / "scripts"
 _ANALYSIS_DIR = _SCRIPT_DIR
 if str(_SCRIPTS_DIR) not in sys.path:

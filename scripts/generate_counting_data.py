@@ -109,7 +109,8 @@ def main():
     # Determine output directory if not provided
     if args.output_dir is None:
         dir_name = f"{args.shape_mode}_{args.color_mode}"
-        args.output_dir = os.path.join("arithmetic-error-probing/data", dir_name)
+        # original: args.output_dir = os.path.join("arithmetic-error-probing/data", dir_name)
+        args.output_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", dir_name)
     
     images_dir = os.path.join(args.output_dir, "images")
     metadata_path = os.path.join(args.output_dir, "metadata.jsonl")

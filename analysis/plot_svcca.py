@@ -10,9 +10,9 @@ Reads the CSV produced by svcca_probe_comparison.py and generates five plots:
   5. Per-dataset grouped bar — one file per dataset with model-wise comparison by probe type
 
 Usage:
-    python analysis_tmp/paper_analysis/plot_svcca.py --csv analysis_tmp/paper_analysis/svcca_results.csv
-    python analysis_tmp/paper_analysis/plot_svcca.py --csv analysis_tmp/paper_analysis/svcca_results.csv --out_dir analysis_tmp/paper_analysis/plots_svcca
-    python analysis_tmp/paper_analysis/plot_svcca.py --csv analysis_tmp/paper_analysis/svcca_results.csv --metrics weight_svcca activ_svcca
+    python analysis/plot_svcca.py --csv analysis/svcca_results.csv
+    python analysis/plot_svcca.py --csv analysis/svcca_results.csv --out_dir analysis/plots_svcca
+    python analysis/plot_svcca.py --csv analysis/svcca_results.csv --metrics weight_svcca activ_svcca
 """
 
 import argparse

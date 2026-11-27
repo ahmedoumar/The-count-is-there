@@ -15,7 +15,8 @@ MODEL_ID="$1"
 SEEDS=(6 24 42)
 DATASETS=(diff_col_sing_shape diff_col_diff_shape sing_col_diff_shape sing_col_sing_shape)
 
-cd /workspace/Ahmed/arithmetic-error-probing || exit 1
+# original: cd /workspace/Ahmed/arithmetic-error-probing || exit 1
+cd "$(dirname "${BASH_SOURCE[0]}")" || exit 1
 
 echo "========================================"
 echo "      Running Batch Pipeline Jobs       "

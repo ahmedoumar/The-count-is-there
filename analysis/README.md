@@ -11,17 +11,17 @@ This directory contains a reproducible analysis pipeline for:
 From repo root:
 
 ```bash
-python analysis_tmp/paper_analysis/build_paper_analysis.py
+python analysis/build_paper_analysis.py
 ```
 
 Optional arguments:
 
 ```bash
-python analysis_tmp/paper_analysis/build_paper_analysis.py \
+python analysis/build_paper_analysis.py \
   --seed_results_glob "scripts/probing_results_SEED_*" \
   --epoch2k_dir "scripts/probing_results_2K_epochs_seed_42" \
   --epoch10k_dir "scripts/probing_results_10K_epochs_seed_42" \
-  --out_dir "analysis_tmp/paper_analysis" \
+  --out_dir "analysis" \
   --bootstrap_samples 10000 \
   --perm_samples 200000 \
   --seed 20260218
@@ -30,30 +30,30 @@ python analysis_tmp/paper_analysis/build_paper_analysis.py \
 To build CountBench-only probe plots:
 
 ```bash
-python analysis_tmp/paper_analysis/build_paper_analysis.py \
+python analysis/build_paper_analysis.py \
   --seed_results_glob "scripts/probing_results_SEED_*" \
   --datasets countbench \
-  --out_dir analysis_tmp/paper_analysis/countbench
+  --out_dir analysis/countbench
 ```
 
 To run CountBench weight-SVCCA only:
 
 ```bash
-python analysis_tmp/paper_analysis/svcca_probe_comparison.py \
+python analysis/svcca_probe_comparison.py \
   --all_seeds \
   --datasets countbench \
   --no_activations \
-  --output_csv analysis_tmp/paper_analysis/countbench/svcca_countbench_weight.csv
+  --output_csv analysis/countbench/svcca_countbench_weight.csv
 ```
 
 Then plot the CountBench weight-SVCCA results:
 
 ```bash
-python analysis_tmp/paper_analysis/plot_svcca.py \
-  --csv analysis_tmp/paper_analysis/countbench/svcca_countbench_weight.csv \
+python analysis/plot_svcca.py \
+  --csv analysis/countbench/svcca_countbench_weight.csv \
   --datasets countbench \
   --metrics weight_svcca \
-  --out_dir analysis_tmp/paper_analysis/countbench/plots_svcca
+  --out_dir analysis/countbench/plots_svcca
 ```
 
 ## Generated Artifacts
@@ -77,7 +77,7 @@ python analysis_tmp/paper_analysis/plot_svcca.py \
 - `summary_snapshot.json`
 
 ### Figures
-All figures are written to `analysis_tmp/paper_analysis/plots/` as both `.pdf` and `.png`:
+All figures are written to `analysis/plots/` as both `.pdf` and `.png`:
 - `fig_detector_global_forest`
 - `fig_detector_heatmap_model_dataset`
 - `fig_f1_vs_delta_scatter`
@@ -119,8 +119,8 @@ A non-sharded reproduction can be run with:
 
 ```bash
 CUBLAS_WORKSPACE_CONFIG=:4096:8 python \
-  analysis_tmp/paper_analysis/train_matched_layer_probes.py \
-  --run-dir analysis_tmp/paper_analysis/matched_layer_initialization_probes_8layers_v1 \
+  analysis/train_matched_layer_probes.py \
+  --run-dir analysis/matched_layer_initialization_probes_8layers_v1 \
   --run-id matched_layer_initialization_probes_8layers_v1 \
   --fixed-split-seed 42 \
   --seeds 6 24 42 \
@@ -133,14 +133,14 @@ CUBLAS_WORKSPACE_CONFIG=:4096:8 python \
 Analyze and plot with:
 
 ```bash
-python analysis_tmp/paper_analysis/analyse_matched_layer_reliability.py \
-  --source-run analysis_tmp/paper_analysis/matched_layer_initialization_probes_8layers_v1 \
-  --output-run analysis_tmp/paper_analysis/matched_layer_weight_reliability_8layers_v1 \
+python analysis/analyse_matched_layer_reliability.py \
+  --source-run analysis/matched_layer_initialization_probes_8layers_v1 \
+  --output-run analysis/matched_layer_weight_reliability_8layers_v1 \
   --run-id matched_layer_weight_reliability_8layers_v1
 
-python analysis_tmp/paper_analysis/plot_matched_layer_reliability_paper.py \
-  --pairwise analysis_tmp/paper_analysis/matched_layer_weight_reliability_8layers_v1/tables/pairwise_weight_similarity.csv \
-  --out-dir analysis_tmp/paper_analysis/matched_layer_weight_reliability_8layers_v1/figures/paper
+python analysis/plot_matched_layer_reliability_paper.py \
+  --pairwise analysis/matched_layer_weight_reliability_8layers_v1/tables/pairwise_weight_similarity.csv \
+  --out-dir analysis/matched_layer_weight_reliability_8layers_v1/figures/paper
 ```
 
 This analysis reports only GT-GT and output-output similarities. Its figure
@@ -163,14 +163,14 @@ dataset, layer, probe architecture, training recipe, and initialization seed.
 Only the training labels differ between `gt_probe` and `output_probe`.
 
 ```bash
-python analysis_tmp/paper_analysis/analyse_matched_layer_probes.py \
-  --run-dir analysis_tmp/paper_analysis/matched_layer_initialization_probes_8layers_v1 \
-  --output-run analysis_tmp/paper_analysis/matched_layer_weight_svcca_8layers_v1 \
+python analysis/analyse_matched_layer_probes.py \
+  --run-dir analysis/matched_layer_initialization_probes_8layers_v1 \
+  --output-run analysis/matched_layer_weight_svcca_8layers_v1 \
   --run-id matched_layer_weight_svcca_8layers_v1
 
-python analysis_tmp/paper_analysis/analyse_matched_layer_probes_cka.py \
-  --source-run analysis_tmp/paper_analysis/matched_layer_initialization_probes_8layers_v1 \
-  --output-run analysis_tmp/paper_analysis/matched_layer_weight_cka_8layers_v1 \
+python analysis/analyse_matched_layer_probes_cka.py \
+  --source-run analysis/matched_layer_initialization_probes_8layers_v1 \
+  --output-run analysis/matched_layer_weight_cka_8layers_v1 \
   --run-id matched_layer_weight_cka_8layers_v1
 ```
 

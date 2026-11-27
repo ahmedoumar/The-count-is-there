@@ -12,7 +12,8 @@ from collections import defaultdict
 import numpy as np
 
 # Configuration
-WORKSPACE_ROOT = Path(__file__).resolve().parents[2] / "scripts"
+# original: WORKSPACE_ROOT = Path("/workspace/Ahmed/arithmetic-error-probing/arithmetic-error-probing")
+WORKSPACE_ROOT = Path(__file__).resolve().parents[1] / "scripts"
 SEEDS = [6, 24, 42]
 MODELS = [
     "InternVL2-1B",

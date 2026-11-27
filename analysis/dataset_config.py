@@ -50,7 +50,7 @@ def default_seed_results_globs() -> list[str]:
     return [
         "scripts/probing_results_SEED_*",
         "probing_results_SEED_*",
-        "arithmetic-error-probing/probing_results_SEED_*",
+        # original: "arithmetic-error-probing/probing_results_SEED_*",
     ]
 
 

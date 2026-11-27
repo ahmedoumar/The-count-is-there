@@ -2,7 +2,8 @@
 set -u -o pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-PROJECT_DIR="${ROOT_DIR}/arithmetic-error-probing"
+# original: PROJECT_DIR="${ROOT_DIR}/arithmetic-error-probing"
+PROJECT_DIR="${ROOT_DIR}/scripts"
 PYTHON_BIN="${PYTHON_BIN:-python3}"
 
 if [[ ! -d "${PROJECT_DIR}" ]]; then
