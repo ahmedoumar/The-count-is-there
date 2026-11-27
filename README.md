@@ -5,12 +5,27 @@ Code for **"The Count Is There, but Misaligned: Understanding and Correcting Cou
 [[Paper (arXiv)](https://arxiv.org/abs/2607.09544)]
 
 <p align="center">
+  <img src="assets/logos/mbzuai.png" alt="MBZUAI" height="55">
+  &nbsp;&nbsp;&nbsp;&nbsp;
+  <b>DataBayt.ai</b>
+  &nbsp;&nbsp;&nbsp;&nbsp;
+  <img src="assets/logos/imperial.png" alt="Imperial College London" height="40">
+</p>
+
+<p align="center">
   <img src="assets/figure1.png" alt="Overview: representation analysis, causal intervention, and detector-guided self-correction" width="100%">
 </p>
 
 ## Abstract
 
 Despite strong performance on many multimodal tasks, vision-language models (VLMs) still struggle with basic object counting. We investigate whether this reflects missing internal knowledge or a gap between internal representations and verbalized outputs. Training simple probes on activations from five VLMs across five counting datasets reveals that nonlinear probes can reliably decode ground-truth counts, generated counts, and error labels with different layer-wise profiles. We introduce Weight-SVCCA, a basis-invariant comparison of probe-weight subspaces, and find low similarity between ground-truth- and output-supervised readouts for several probe families, consistent with a readout subspace misalignment hypothesis. We further validate our findings with a causal steering intervention, showing that strengthening the direction of count-identified probes improves model counting performance. Motivated by this result, we propose a detector-guided self-correction method that selectively re-prompts the model only when an internal error detector predicts failure. This simple inference-time intervention improves counting accuracy by up to 15.6 percentage points, without any parameter updates. Our results support activation-based error probing as both a practical tool for improving VLM counting and a mechanistic lens on the gap between internal knowledge and model outputs.
+
+## Key Findings
+
+1. **The count is there.** Nonlinear probes on VLM activations reliably decode the ground-truth count, the model's generated count, and whether the answer is wrong. Each signal has its own layer-wise profile.
+2. **But it is misaligned.** Weight-SVCCA, our basis-invariant comparison of probe-weight subspaces, finds low similarity between ground-truth-supervised and output-supervised readouts for several probe families. This is consistent with the correct count living in a readout subspace that is weakly coupled to generation.
+3. **The internal signal is causal.** Steering activations along the probe-derived direction improves counting accuracy over a random-direction baseline. The size of the gain depends on the dataset and on the steering strength.
+4. **Internal error detectors enable cheap self-correction.** Re-prompting only when an internal error detector predicts a failure improves accuracy over the raw model for every model and dataset, by up to +15.6 pp, with no parameter updates. It also beats a budget-matched random re-prompting baseline in all 20 model–dataset settings. Better detectors give larger gains (Spearman ρ = 0.80 between detector F1 and accuracy gain).
 
 ## Results
 
