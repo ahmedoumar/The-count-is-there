@@ -65,7 +65,13 @@ This aggregates results over seeds, models, datasets and detectors, runs the sta
 
 Additional experiments: `scripts/causal_intervention/` (causal steering of count representations) and `scripts/entropy_baseline_counting.py` (an entropy-based error-detection baseline).
 
+## Acknowledgements
+
+Parts of this code (probe and error-detector training, and self-correction) are adapted from the code of [Probing for Arithmetic Errors in Language Models](https://arxiv.org/abs/2507.12379) (Sun, Stolfo & Sachan, 2025). We thank the authors for releasing it.
+
 ## Citation
+
+If you use this code, please cite our paper:
 
 ```bibtex
 @misc{elshangiti2026counttheremisalignedunderstanding,
@@ -76,5 +82,19 @@ Additional experiments: `scripts/causal_intervention/` (causal steering of count
       archivePrefix={arXiv},
       primaryClass={cs.CV},
       url={https://arxiv.org/abs/2607.09544},
+}
+```
+
+and the work our code builds on:
+
+```bibtex
+@inproceedings{sun-etal-2025-arithmeticerrorprobing,
+    title = "Probing for Arithmetic Errors in Language Models",
+    author = "Sun, Yucheng  and
+      Stolfo, Alessandro  and
+      Sachan, Mrinmaya",
+    journal      = {CoRR},
+    year         = {2025},
+    url          = {https://doi.org/10.48550/arXiv.2507.12379},
 }
 ```
